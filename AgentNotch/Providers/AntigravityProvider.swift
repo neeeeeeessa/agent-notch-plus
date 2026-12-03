@@ -462,8 +462,7 @@ nonisolated struct AntigravityDiscovery {
         var codePath: CFURL?
         guard SecCodeCopyPath(staticCode, [], &codePath) == errSecSuccess,
               let codeURL = codePath as URL?,
-              codeURL.resolvingSymlinksInPath().standardizedFileURL.path
-                  == expectedExecutable.resolvingSymlinksInPath().standardizedFileURL.path
+              matchesRunningExecutable(codeURL, expected: expectedExecutable)
         else { return false }
 
         var infoCF: CFDictionary?
@@ -475,6 +474,19 @@ nonisolated struct AntigravityDiscovery {
         let hardenedRuntime: UInt32 = 0x0001_0000
         let adHoc: UInt32 = 0x0000_0002
         return (flags & hardenedRuntime) != 0 && (flags & adHoc) == 0
+    }
+
+    static func matchesRunningExecutable(_ running: URL, expected: URL) -> Bool {
+        let running = running.resolvingSymlinksInPath().standardizedFileURL
+        let expected = expected.resolvingSymlinksInPath().standardizedFileURL
+        if running == expected { return true }
+        guard running.deletingLastPathComponent() == expected.deletingLastPathComponent() else { return false }
+        let prefix = expected.lastPathComponent + "."
+        let name = running.lastPathComponent
+        guard name.hasPrefix(prefix), name.hasSuffix(".old") else { return false }
+        // agy's updater renames the running executable to agy.<timestamp>.old.
+        let timestamp = name.dropFirst(prefix.count).dropLast(".old".count)
+        return !timestamp.isEmpty && timestamp.utf8.allSatisfy { (48...57).contains($0) }
     }
 
     static func commandArguments(_ command: Substring, executable: String) -> Substring? {

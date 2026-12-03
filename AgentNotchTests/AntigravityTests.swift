@@ -399,6 +399,25 @@ struct AntigravityTests {
         ])
     }
 
+    @Test func runningAgySurvivesUpdaterRenameOnlyInItsInstallDirectory() {
+        let installed = URL(fileURLWithPath: "/synthetic/.local/bin/agy")
+        let backup = URL(fileURLWithPath: "/synthetic/.local/bin/agy.1796326001421065000.old")
+        #expect(AntigravityDiscovery.matchesRunningExecutable(installed, expected: installed))
+        #expect(AntigravityDiscovery.matchesRunningExecutable(backup, expected: installed))
+        for path in [
+            "/synthetic/.local/bin/agy.old",
+            "/synthetic/.local/bin/agy..old",
+            "/synthetic/.local/bin/agy.untrusted.old",
+            "/synthetic/.local/bin/agy.123.old.extra",
+            "/synthetic/.local/bin/agy.１２３.old",
+            "/synthetic/.local/bin/other.123.old",
+            "/elsewhere/agy.1796326001421065000.old",
+            "/synthetic/.local/bin/agy.123.old/agy",
+        ] {
+            #expect(!AntigravityDiscovery.matchesRunningExecutable(URL(fileURLWithPath: path), expected: installed))
+        }
+    }
+
     @Test func liveGoogleCLISignatureRejectsCurrentTestProcess() {
         let current = URL(fileURLWithPath: CommandLine.arguments[0])
         #expect(!AntigravityDiscovery.verifyGoogleSignedCLI(pid: getpid(), expectedExecutable: current))
