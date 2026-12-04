@@ -114,7 +114,8 @@ enum GrokBuildUsage {
             id: "credits",
             label: weekly ? "Weekly allowance" : "Allowance",
             usedFraction: overall / 100,
-            resetsAt: date(period?["end"]) ?? date(config["billingPeriodEnd"])
+            resetsAt: date(period?["end"]) ?? date(config["billingPeriodEnd"]),
+            span: weekly ? .weekly : nil
         )
         let productRows = products(from: config["productUsage"])
         let billing = GrokBilling(

@@ -14,6 +14,10 @@ nonisolated enum NotchMetrics {
     static let ringLineWidth: CGFloat = 3
     static let trackLineWidth: CGFloat = 5.5
     static let glyphSize: CGFloat = 17
+    /// The weekly ring sits one track width plus a hairline gap inside the session ring.
+    static let innerRingInset: CGFloat = trackLineWidth + 1.5
+    /// Glyph size when the inner ring is drawn, so it clears that ring's track.
+    static let innerGlyphSize: CGFloat = 13
     static let labelHeight: CGFloat = 17
     /// Ring centre to label centre.
     static let ringToLabel: CGFloat = 41

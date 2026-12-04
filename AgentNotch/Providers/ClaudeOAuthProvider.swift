@@ -54,14 +54,14 @@ nonisolated struct ClaudeOAuthProvider: UsageProvider {
             id: "session",
             label: "Current session"
         ) {
-            windows.append(window)
+            windows.append(window.spanning(.session))
         }
         if let window = bucketWindow(
             root["seven_day"],
             id: "weekly",
             label: "All models"
         ) {
-            windows.append(window)
+            windows.append(window.spanning(.weekly))
         }
         let limits = root["limits"] as? [Any] ?? []
         for entry in limits {
@@ -77,7 +77,9 @@ nonisolated struct ClaudeOAuthProvider: UsageProvider {
                     id: "weekly_\(displayName.lowercased())",
                     label: displayName,
                     usedFraction: percent / 100,
-                    resetsAt: (object["resets_at"] as? String).flatMap(JSONDate.parse)
+                    resetsAt: (object["resets_at"] as? String).flatMap(JSONDate.parse),
+                    span: .weekly,
+                    pool: displayName.lowercased()
                 )
             )
         }

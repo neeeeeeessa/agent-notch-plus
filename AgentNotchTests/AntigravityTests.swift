@@ -97,6 +97,8 @@ struct AntigravityTests {
         ])
         #expect(abs((snapshot.headline?.usedFraction ?? 0) - (1 - 0.1785842)) < 0.000001)
         #expect(snapshot.headline?.resetsAt == ISO8601DateFormatter().date(from: "2026-11-27T14:12:16Z"))
+        #expect(snapshot.ring.session?.id == "gemini-session")
+        #expect(snapshot.ring.weekly?.id == "gemini-weekly")
         #expect(snapshot.windows.last?.usedFraction == 0)
     }
 
