@@ -40,14 +40,21 @@ struct HoverGIFRenderTests {
 
             func fetch() async throws -> ProviderSnapshot {
                 var sample = try await DemoUsageProvider(id: id).fetch()
-                // Keep the original GIF's single-window Claude and Codex examples.
-                let originalUsage: [ProviderID: Double] = [.claude: 0.40, .codex: 0.18]
-                if let fraction = originalUsage[id] {
+                // Keep the original GIF's Claude and Codex percentages: the session (outer ring) is the
+                // fuller limit, with a lighter weekly limit on the inner ring.
+                let originalUsage: [ProviderID: (session: Double, weekly: Double)] = [
+                    .claude: (0.40, 0.25), .codex: (0.18, 0.12),
+                ]
+                if let usage = originalUsage[id] {
                     sample.windows = [
                         LimitWindow(
+                            id: "session", label: "Current session",
+                            usedFraction: usage.session,
+                            resetsAt: sample.fetchedAt.addingTimeInterval(3 * 3600), span: .session),
+                        LimitWindow(
                             id: "weekly", label: "Weekly limit",
-                            usedFraction: fraction,
-                            resetsAt: sample.fetchedAt.addingTimeInterval(3 * 86400))
+                            usedFraction: usage.weekly,
+                            resetsAt: sample.fetchedAt.addingTimeInterval(3 * 86400), span: .weekly),
                     ]
                     sample.sessions = []
                 }

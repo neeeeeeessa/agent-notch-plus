@@ -89,8 +89,24 @@ nonisolated struct LimitWindow: Codable, Sendable, Identifiable, Equatable {
     /// 0...1, may exceed 1 when a provider reports overage.
     var usedFraction: Double
     var resetsAt: Date?
+    /// How long the window runs, when the provider says.
+    var span: Span? = nil
+    /// Which separate allowance the window counts against. Nil is the provider's main one.
+    /// Antigravity's Gemini and Claude + GPT groups, or a Claude model's own weekly limit, are separate.
+    var pool: String? = nil
+
+    enum Span: String, Codable, Sendable {
+        case session
+        case weekly
+    }
 
     var band: UsageBand { UsageBand(fraction: usedFraction) }
+
+    func spanning(_ span: Span) -> LimitWindow {
+        var copy = self
+        copy.span = span
+        return copy
+    }
 }
 
 /// A live agent process owned by the provider's tool, shown under the limits.
@@ -218,8 +234,24 @@ nonisolated struct ProviderSnapshot: Codable, Sendable, Equatable {
     /// RAM-only account identity used to avoid showing one account's reading for another. Never displayed, logged or persisted.
     var accountBinding: String? = nil
 
-    /// The window that drives the ring: the first one, which every provider orders as its headline.
-    var headline: LimitWindow? { windows.first }
+    /// The two limits the ring draws, both from the pool of the provider's first window:
+    /// its session limit on the outer ring and its weekly limit on the inner one.
+    /// A reading without spans (a saved one from before, or Grok's single allowance) draws its first window outside.
+    var ring: (session: LimitWindow?, weekly: LimitWindow?) {
+        guard let first = windows.first else { return (nil, nil) }
+        let pool = windows.filter { $0.pool == first.pool }
+        let session = pool.first { $0.span == .session }
+        let weekly = pool.first { $0.span == .weekly }
+        if session == nil, weekly == nil { return (first, nil) }
+        return (session, weekly)
+    }
+
+    /// The limit behind the percentage: whichever of the ring's two is closer to running out,
+    /// because both have to have room before the pool can be used.
+    var headline: LimitWindow? {
+        let ring = ring
+        return [ring.session, ring.weekly].compactMap { $0 }.max { $0.usedFraction < $1.usedFraction }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, account, plan, windows, sessions, fetchedAt, sourceIsStale, grokBilling, resetCredits
@@ -328,12 +360,12 @@ nonisolated enum ProviderStatus: Sendable, Equatable {
     static let outdatedAfter: TimeInterval = 15 * 60
 
     /// A stale reading too old to pass for the current percentage: past `outdatedAfter`,
-    /// or past its headline window's reset, after which the number is known to be wrong.
+    /// or past the reset of either limit the ring draws, after which that ring is known to be wrong.
     func isOutdated(at now: Date) -> Bool {
         guard case .ready(let snapshot, true) = self else { return false }
         if now.timeIntervalSince(snapshot.fetchedAt) >= Self.outdatedAfter { return true }
-        if let resetsAt = snapshot.headline?.resetsAt, resetsAt <= now { return true }
-        return false
+        let ring = snapshot.ring
+        return [ring.session, ring.weekly].contains { ($0?.resetsAt ?? .distantFuture) <= now }
     }
 
     /// Compact age of a reading for the circle label: "15m", "3h", "2d".

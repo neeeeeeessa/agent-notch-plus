@@ -257,7 +257,8 @@ nonisolated struct CodexLocalProvider: UsageProvider {
             id: id,
             label: label(minutes: minutes),
             usedFraction: used / 100,
-            resetsAt: resets
+            resetsAt: resets,
+            span: minutes == 300 ? .session : minutes == 10080 ? .weekly : nil
         )
     }
 

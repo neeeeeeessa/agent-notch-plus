@@ -231,6 +231,10 @@ struct ProviderCell: View {
 
     private var headline: LimitWindow? { status.snapshot?.headline }
     private var dimmed: Bool { headline == nil || status.isStale }
+    /// The glyph shrinks to clear the inner ring when there is one.
+    private var glyphSize: CGFloat {
+        status.snapshot?.ring.weekly == nil ? NotchMetrics.glyphSize : NotchMetrics.innerGlyphSize
+    }
     private var resetCredits: ResetCredits? { status.snapshot?.resetCredits }
     private var activeResetCount: Int { resetCredits?.activeCount() ?? 0 }
     private var hasExpiringResetSoon: Bool {
@@ -248,14 +252,17 @@ struct ProviderCell: View {
             ZStack {
                 StatusRing(
                     // An outdated reading would pass for the current level; show its age instead.
-                    fraction: outdated ? nil : headline?.usedFraction,
+                    outer: outdated ? nil : status.snapshot?.ring.session?.usedFraction,
+                    inner: outdated ? nil : status.snapshot?.ring.weekly?.usedFraction,
                     color: headline == nil ? .clear : id.accentColor,
                     dimmed: status.isStale
                 )
+                .accessibilityElement()
+                .accessibilityLabel(ringDescription(outdated: outdated))
                 .rotationEffect(.degrees(Double(spinTurns) * 360))
                 .animation(.easeInOut(duration: 0.75), value: spinTurns)
                 ProviderGlyph(id: id)
-                    .frame(width: NotchMetrics.glyphSize, height: NotchMetrics.glyphSize)
+                    .frame(width: glyphSize, height: glyphSize)
                     .foregroundStyle(.white)
                     .opacity(dimmed ? 0.42 : 1)
             }
@@ -273,6 +280,14 @@ struct ProviderCell: View {
             label(outdated: outdated, now: now)
                 .frame(height: NotchMetrics.labelHeight)
         }
+    }
+
+    private func ringDescription(outdated: Bool) -> String {
+        guard !outdated, let ring = status.snapshot?.ring else { return id.displayName }
+        let windows = [ring.session, ring.weekly].compactMap { $0 }
+        guard !windows.isEmpty else { return id.displayName }
+        let parts = windows.map { "\($0.label) \(Int(($0.usedFraction * 100).rounded())) percent used" }
+        return "\(id.displayName): " + parts.joined(separator: ", ")
     }
 
     @ViewBuilder
@@ -319,14 +334,27 @@ struct ResetCountPill: View {
 }
 
 /// Thick near-black track with a thinner arc running down its middle, clockwise from twelve o'clock.
+/// The outer ring is the session limit. When the pool also has a weekly limit, a second, smaller
+/// ring inside it shows that, so both read at a glance.
 struct StatusRing: View {
-    var fraction: Double?
+    var outer: Double?
+    var inner: Double?
     var color: Color
     var dimmed: Bool
 
     var body: some View {
-        let inset = NotchMetrics.trackLineWidth / 2
         ZStack {
+            Self.ring(outer, color: color, dimmed: dimmed)
+            if let inner {
+                Self.ring(inner, color: color, dimmed: dimmed)
+                    .padding(NotchMetrics.innerRingInset)
+            }
+        }
+    }
+
+    private static func ring(_ fraction: Double?, color: Color, dimmed: Bool) -> some View {
+        let inset = NotchMetrics.trackLineWidth / 2
+        return ZStack {
             Circle()
                 .stroke(Color.white.opacity(0.075), lineWidth: NotchMetrics.trackLineWidth)
                 .padding(inset)

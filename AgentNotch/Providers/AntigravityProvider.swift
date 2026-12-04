@@ -552,7 +552,9 @@ nonisolated enum AntigravityQuota {
                 if $0.remaining == $1.remaining { return $0.reset != nil && $1.reset == nil }
                 return $0.remaining < $1.remaining
             }).map {
-                LimitWindow(id: (grouped ? ["gemini-session", "gemini-weekly", "3p-session", "3p-weekly"] : ["gemini", "", "3p"])[rank], label: $0.label, usedFraction: 1 - $0.remaining, resetsAt: $0.reset)
+                LimitWindow(id: (grouped ? ["gemini-session", "gemini-weekly", "3p-session", "3p-weekly"] : ["gemini", "", "3p"])[rank], label: $0.label, usedFraction: 1 - $0.remaining, resetsAt: $0.reset,
+                            span: grouped ? (rank.isMultiple(of: 2) ? .session : .weekly) : nil,
+                            pool: rank < 2 ? nil : "3p")
             }
         }
         let identity = identity(in: status)

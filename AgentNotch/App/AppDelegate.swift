@@ -312,19 +312,23 @@ internal nonisolated struct DemoUsageProvider: UsageProvider {
                         id: "session",
                         label: "Current session",
                         usedFraction: 0.73,
-                        resetsAt: now.addingTimeInterval(80 * 60)
+                        resetsAt: now.addingTimeInterval(80 * 60),
+                        span: .session
                     ),
                     LimitWindow(
                         id: "weekly",
                         label: "All models",
                         usedFraction: 0.42,
-                        resetsAt: weeklyReset
+                        resetsAt: weeklyReset,
+                        span: .weekly
                     ),
                     LimitWindow(
                         id: "weekly_sonnet",
                         label: "Sonnet",
                         usedFraction: 0.28,
-                        resetsAt: weeklyReset
+                        resetsAt: weeklyReset,
+                        span: .weekly,
+                        pool: "sonnet"
                     ),
                 ],
                 sessions: [
@@ -336,7 +340,15 @@ internal nonisolated struct DemoUsageProvider: UsageProvider {
                         startedAt: now.addingTimeInterval(-12 * 60)
                     )
                 ],
-                fetchedAt: now
+                fetchedAt: now,
+                resetCredits: ResetCredits(
+                    availableCount: 2,
+                    items: [
+                        ResetCredit(id: "sample-5h", label: "5-hour reset", expiresAt: now.addingTimeInterval(3 * 24 * 60 * 60)),
+                        ResetCredit(id: "sample-weekly", label: "Weekly reset", expiresAt: now.addingTimeInterval(12 * 24 * 60 * 60)),
+                    ],
+                    checkedAt: now.addingTimeInterval(-20 * 60)
+                )
             )
         case .codex:
             return ProviderSnapshot(
@@ -348,31 +360,44 @@ internal nonisolated struct DemoUsageProvider: UsageProvider {
                         id: "primary",
                         label: "Current session",
                         usedFraction: 0.21,
-                        resetsAt: now.addingTimeInterval(4 * 60 * 60)
+                        resetsAt: now.addingTimeInterval(4 * 60 * 60),
+                        span: .session
                     ),
                     LimitWindow(
                         id: "secondary",
                         label: "Weekly limit",
                         usedFraction: 0.54,
-                        resetsAt: now.addingTimeInterval(3 * 24 * 60 * 60)
+                        resetsAt: now.addingTimeInterval(3 * 24 * 60 * 60),
+                        span: .weekly
                     ),
                 ],
-                fetchedAt: now
+                fetchedAt: now,
+                resetCredits: ResetCredits(
+                    availableCount: 1,
+                    items: [ResetCredit(id: "sample-full", label: "Full reset", expiresAt: now.addingTimeInterval(20 * 24 * 60 * 60))]
+                )
             )
         case .antigravity:
             return ProviderSnapshot(
                 id: id, account: "Sample data", plan: "AI Pro",
                 windows: [
                     LimitWindow(id: "gemini-session", label: "Gemini session", usedFraction: 0.35,
-                                resetsAt: now.addingTimeInterval(7200)),
+                                resetsAt: now.addingTimeInterval(7200), span: .session),
                     LimitWindow(id: "gemini-weekly", label: "Gemini weekly", usedFraction: 0.2,
-                                resetsAt: now.addingTimeInterval(259200)),
+                                resetsAt: now.addingTimeInterval(259200), span: .weekly),
                     LimitWindow(id: "3p-session", label: "Claude + GPT session", usedFraction: 0.48,
-                                resetsAt: now.addingTimeInterval(10800)),
+                                resetsAt: now.addingTimeInterval(10800), span: .session, pool: "3p"),
                     LimitWindow(id: "3p-weekly", label: "Claude + GPT weekly", usedFraction: 0.27,
-                                resetsAt: now.addingTimeInterval(345600)),
+                                resetsAt: now.addingTimeInterval(345600), span: .weekly, pool: "3p"),
                 ],
-                fetchedAt: now
+                fetchedAt: now,
+                resetCredits: ResetCredits(
+                    availableCount: 3,
+                    items: [
+                        ResetCredit(id: "sample-full-a", label: "Full reset", expiresAt: now.addingTimeInterval(9 * 24 * 60 * 60), count: 2),
+                        ResetCredit(id: "sample-full-b", label: "Full reset", expiresAt: now.addingTimeInterval(25 * 24 * 60 * 60)),
+                    ]
+                )
             )
         case .grokBuild:
             return ProviderSnapshot(
