@@ -3,6 +3,24 @@
     <channel>
         <title>AgentNotch</title>
         <item>
+            <title>1.3.4</title>
+            <pubDate>Fri, 04 Dec 2026 14:50:39 +0100</pubDate>
+            <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
+            <sparkle:version>202612041349</sparkle:version>
+            <sparkle:shortVersionString>1.3.4</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[## Changed
+
+- **Two rings: session outside, weekly inside.** Each circle now shows both limits of the provider's main pool: the outer ring is the session limit, the inner ring the weekly one. The percentage is whichever is closer to running out, so a spent weekly limit no longer reads 0%. Grok reports a single allowance and keeps one ring.
+- **Other pools stay on the card.** Antigravity's Claude + GPT limits and Claude's per-model weekly limits are listed on the card, not drawn on the ring.
+
+## Fixed
+
+- **Old readings age out on either limit.** A reading that can't refresh stops showing as current once either ring's limit has reset.
+]]></description>
+            <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.4/AgentNotchPlus.zip" length="4368141" type="application/octet-stream" sparkle:edSignature="6Ml3Nw2sn0CvrtLhxkjC/77usdVNQ1dzfnXY+Hy/Bwn9uwqwD94MIadGEMjJKTNLpHG5hKsOWneXGJ9dJYKhBw=="/>
+        </item>
+        <item>
             <title>1.3.3</title>
             <pubDate>Fri, 04 Dec 2026 14:30:27 +0100</pubDate>
             <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
@@ -34,19 +52,6 @@
 - **The real Antigravity logo.** The Antigravity circle and card now show Antigravity's own arch mark, matching how Claude, Codex and Grok appear. 1.3.0 and 1.3.1 showed a placeholder icon.
 ]]></description>
             <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.2/AgentNotchPlus.zip" length="4240216" type="application/octet-stream" sparkle:edSignature="gJkThpj7HaAm4foaa7RkzhMOgen7hONieeH4wCrZis1p+7ckWuOsXPqxBfVyZqZB7tjQ27PjzA/RPIO6eHzIAQ=="/>
-        </item>
-        <item>
-            <title>1.3.1</title>
-            <pubDate>Fri, 27 Nov 2026 15:49:31 +0100</pubDate>
-            <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
-            <sparkle:version>202611271448</sparkle:version>
-            <sparkle:shortVersionString>1.3.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[## Fixed
-
-- **Long limit names stay readable.** On the Antigravity card, "Claude + GPT session" and "Claude + GPT weekly" used to break in the middle of the name. Now, when a name and its reset time don't fit on one line, the reset time moves under the name. Rows that already fit look the same as before.
-]]></description>
-            <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.1/AgentNotchPlus.zip" length="4225304" type="application/octet-stream" sparkle:edSignature="e3Dx4UyP8yDyArxnTWQU55qjzUabwA6sjKmTsXLKaz9fqSP7I7xyMRDN8zOx+IeVD9SsdfkEDAmeYXEb1AjeAQ=="/>
         </item>
     </channel>
 </rss>
