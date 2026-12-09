@@ -3,6 +3,25 @@
     <channel>
         <title>AgentNotch</title>
         <item>
+            <title>1.3.5</title>
+            <pubDate>Wed, 09 Dec 2026 21:24:55 +0100</pubDate>
+            <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
+            <sparkle:version>202612092023</sparkle:version>
+            <sparkle:shortVersionString>1.3.5</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[## New
+
+- **Multiple accounts per assistant.** Add extra Claude, ChatGPT, Grok, and Antigravity accounts with the same **Add Account…** flow in Settings. Each added account signs in through its vendor's official CLI in an isolated private directory, keeps your existing CLI/desktop sign-ins intact, and gets its own ring in the notch (with `1`, `2`, … badges when multiple accounts share a vendor).
+- **Adaptive notch layout.** The notch scales cleanly when showing more than four circles and supports reconnecting or removing added accounts in Settings.
+
+## Fixed
+
+- **Grok Build 2.0+ support.** Reads unified `cursor::session` logins in `auth.json` via `grok usage --json` for both primary and added Grok accounts, while keeping legacy `auth.x.ai` support as fallback.
+- **Isolated Antigravity storage and discovery.** Picks the newest signed Antigravity CLI version by modification time and prunes temporary session logs/databases after isolated quota checks.
+]]></description>
+            <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.5/AgentNotchPlus.zip" length="4640453" type="application/octet-stream" sparkle:edSignature="IIMLHqYG57iwigb1dH5EIxDO0Z2kybWdjvF9rjoUsibiUs1Fm9r+3NF2uU7osIPK47O80qVqJGW2MQKBtRxEAw=="/>
+        </item>
+        <item>
             <title>1.3.4</title>
             <pubDate>Fri, 04 Dec 2026 14:50:39 +0100</pubDate>
             <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
@@ -39,19 +58,6 @@
 - **Grok card height.** The card lists up to 6 products and folds the rest into "N more products", so it stays within the notch's height limit.
 ]]></description>
             <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.3/AgentNotchPlus.zip" length="4359457" type="application/octet-stream" sparkle:edSignature="avrssjdAIwSNuSvOU1G0fHaWu+S9ZYyJjAB2SuZpOuxflN/ufB0Ws+vPdZlVl/xfynI2YEYJqF9TvvVMnSMlBQ=="/>
-        </item>
-        <item>
-            <title>1.3.2</title>
-            <pubDate>Fri, 27 Nov 2026 15:54:21 +0100</pubDate>
-            <link>https://github.com/neeeeeeessa/agent-notch-plus</link>
-            <sparkle:version>202611271453</sparkle:version>
-            <sparkle:shortVersionString>1.3.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[## Fixed
-
-- **The real Antigravity logo.** The Antigravity circle and card now show Antigravity's own arch mark, matching how Claude, Codex and Grok appear. 1.3.0 and 1.3.1 showed a placeholder icon.
-]]></description>
-            <enclosure url="https://github.com/neeeeeeessa/agent-notch-plus/releases/download/v1.3.2/AgentNotchPlus.zip" length="4240216" type="application/octet-stream" sparkle:edSignature="gJkThpj7HaAm4foaa7RkzhMOgen7hONieeH4wCrZis1p+7ckWuOsXPqxBfVyZqZB7tjQ27PjzA/RPIO6eHzIAQ=="/>
         </item>
     </channel>
 </rss>
