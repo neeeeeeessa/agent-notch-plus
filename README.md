@@ -16,7 +16,9 @@ You choose which assistants appear. Each one has a single switch in Settings. Wh
 
 The Antigravity circle follows your Gemini 5-hour limit. Its card lists the Gemini and the Claude + GPT limits, each with a 5-hour and a weekly window and its reset time.
 
-To add an Antigravity account, enable its usage access and choose **Settings → Antigravity accounts → Add account**. Give the account a name, sign in with Google, and paste the code or returned URL into Notch. Repeat for your second account. The official Antigravity CLI (1.5.22 or later) handles sign-in and reads quota without a model session, including for exhausted accounts. Switch between Antigravity accounts using the tabs in the existing usage card behind one Antigravity icon; names are labels you choose, not verified Google email addresses. Added connections use Notch-owned profiles rather than T3 Code profiles. The CLI still uses its default credential backend; a working macOS Keychain may be required, and multiple independently added CLI sign-ins are not yet verified.
+Settings groups each provider’s usage access and linked accounts in one card. Claude, ChatGPT and Grok show the existing tool-owned account, with Refresh and Manage account guidance. Additional sign-ins for those providers are not supported in Notch.
+
+To add an Antigravity account, enable its usage access and choose **Settings → Accounts → Antigravity → Add account**. Give the account a name, sign in with Google, and paste the code or returned URL into Notch. Repeat for your second account. The official Antigravity CLI (1.5.22 or later) handles sign-in and reads quota without a model session, including for exhausted accounts. Switch between Antigravity accounts using the tabs in the existing usage card behind one Antigravity icon; names are labels you choose, not verified Google email addresses. Added connections use Notch-owned profiles rather than T3 Code profiles. The CLI still uses its default credential backend; a working macOS Keychain may be required, and multiple independently added CLI sign-ins are not yet verified.
 
 **Find accounts** also discovers already-running local Antigravity sessions. Multiple detected sessions with the same email share one account entry. Added connections are separate from detected sessions, so hide or remove its detected account entry if you add the same Google account here. Inactive connections retain a dated last reading. Removing an added account deletes its Notch profile and requires signing in again; removing a detected account entry does not sign out its owning tool and **Find accounts** can restore it. Turning usage access off stops reads and clears saved quota readings, while keeping added sign-ins for when you turn access back on.
 
@@ -24,7 +26,7 @@ You can put the notch on the right, left, top, or bottom edge. It can stay open,
 
 Notch does not create provider accounts. It can connect an existing Google account through the official Antigravity sign-in. Claude uses the sign-in Claude Code already saved. Codex uses the sign-in Codex already saved. Grok uses the sign-in the Grok CLI already saved. Antigravity can use an added account or a locally running Antigravity app.
 
-The Antigravity ring and usage card show the selected account. Click its account tab to switch; the selection is remembered. Rename accounts in Settings → Antigravity accounts → … → Rename. Each account keeps its own quota windows, resets and refresh control.
+The Antigravity ring and usage card show the selected account. Click its account tab to switch; the selection is remembered. Rename accounts in Settings → Accounts → Antigravity → … → Rename. Each account keeps its own quota windows, resets and refresh control.
 
 ## Changes from Agent Notch
 

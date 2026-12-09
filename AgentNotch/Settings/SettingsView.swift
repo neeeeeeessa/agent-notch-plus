@@ -68,11 +68,6 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 26) {
                 header
                 assistants
-                #if !AGENTNOTCH_DEMO
-                if preferences.usageAccessProviders.contains(.antigravity) {
-                    antigravityAccounts
-                }
-                #endif
                 placement
                 presence
                 updates
@@ -140,7 +135,7 @@ struct SettingsView: View {
     }
 
     private var assistants: some View {
-        Section("Assistants") {
+        Section("Accounts") {
             VStack(spacing: 8) {
                 ForEach(ProviderID.allCases) { id in
                     #if AGENTNOTCH_DEMO
@@ -153,57 +148,27 @@ struct SettingsView: View {
                         )
                     )
                     #else
-                    AccountRow(
+                    ProviderAccountsCard(
                         id: id,
-                        status: store.status(for: id),
                         isEnabled: Binding(
                             get: { preferences.usageAccessProviders.contains(id) },
-                            set: { allowed in
-                                if !allowed {
-                                    grantCoordinator.cancel(id)
-                                    Keychain.clearApprovedSession(provider: id)
-                                    preferences.setUsageAccess(id, allowed: false)
-                                    store.setEnabledProviders(preferences.usageAccessProviders)
-                                    usageAccessError = nil
-                                    return
-                                }
-                                guard let generation = grantCoordinator.begin(id) else { return }
-                                let providerID = id
-                                Task { @MainActor in
-                                    let outcome = await Task.detached { () -> Result<Void, Error> in
-                                        do {
-                                            try UsageAccessGrant.perform(providerID)
-                                            return .success(())
-                                        } catch {
-                                            return .failure(error)
-                                        }
-                                    }.value
-                                    guard grantCoordinator.complete(providerID, generation: generation) else {
-                                        return
-                                    }
-                                    switch outcome {
-                                    case .success:
-                                        preferences.setUsageAccess(providerID, allowed: true)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = nil
-                                    case .failure(let error):
-                                        if Keychain.isOverlappingGrant(error) { return }
-                                        preferences.setUsageAccess(providerID, allowed: false)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = (error as? UsageProviderError)?.message
-                                            ?? "macOS did not allow reading the existing sign-in."
-                                    }
-                                }
-                            }
+                            set: { setUsageAccess(id, allowed: $0) }
                         ),
-                        grantsUsageAccess: true,
                         isApproving: grantCoordinator.approving.contains(id)
-                    )
+                    ) {
+                        if id == .antigravity {
+                            antigravityAccounts
+                        } else {
+                            LinkedProviderAccount(id: id, status: store.status(for: id),
+                                                  isRefreshing: store.refreshing.contains(id),
+                                                  refresh: { store.refresh(id, manual: true) })
+                        }
+                    }
                     #endif
                 }
             }
             #if !AGENTNOTCH_DEMO
-            Text("Turn on an assistant to read its usage and show its circle in the notch. Your choices are remembered. macOS may ask the first time a Keychain item is read.")
+            Text("Usage access shows a provider in the notch. macOS may ask to read its saved sign-in.")
                 .settingsDetail()
             if let usageAccessError {
                 Text(usageAccessError)
@@ -216,11 +181,45 @@ struct SettingsView: View {
     }
 
     #if !AGENTNOTCH_DEMO
+    private func setUsageAccess(_ id: ProviderID, allowed: Bool) {
+        if !allowed {
+            grantCoordinator.cancel(id)
+            Keychain.clearApprovedSession(provider: id)
+            preferences.setUsageAccess(id, allowed: false)
+            store.setEnabledProviders(preferences.usageAccessProviders)
+            usageAccessError = nil
+            return
+        }
+        guard let generation = grantCoordinator.begin(id) else { return }
+        Task { @MainActor in
+            let outcome = await Task.detached { () -> Result<Void, Error> in
+                do {
+                    try UsageAccessGrant.perform(id)
+                    return .success(())
+                } catch { return .failure(error) }
+            }.value
+            guard grantCoordinator.complete(id, generation: generation) else { return }
+            switch outcome {
+            case .success:
+                preferences.setUsageAccess(id, allowed: true)
+                store.setEnabledProviders(preferences.usageAccessProviders)
+                usageAccessError = nil
+            case .failure(let error):
+                if Keychain.isOverlappingGrant(error) { return }
+                preferences.setUsageAccess(id, allowed: false)
+                store.setEnabledProviders(preferences.usageAccessProviders)
+                usageAccessError = (error as? UsageProviderError)?.message
+                    ?? "macOS did not allow reading the existing sign-in."
+            }
+        }
+    }
+
     private var antigravityAccounts: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let accounts = store.antigravityAccounts.accounts.filter { !$0.removed }
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Antigravity accounts")
-                    .font(.system(size: 13, weight: .semibold))
+                Text(accounts.count == 1 ? "1 account" : "\(accounts.count) accounts")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
                 Button {
                     antigravityAccountName = ""
@@ -232,7 +231,6 @@ struct SettingsView: View {
                 .controlSize(.small)
                 .disabled(store.removingAntigravityAccount || store.antigravityAccounts.accounts.count >= 16)
             }
-            let accounts = store.antigravityAccounts.accounts.filter { !$0.removed }
             if !accounts.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(accounts) { account in
@@ -298,16 +296,15 @@ struct SettingsView: View {
                                 Text("Use a shorter name without line breaks.").settingsDetail()
                             }
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 10)
+                        .padding(.vertical, 6)
                         if account.id != accounts.last?.id {
-                            Divider().padding(.horizontal, 12)
+                            Divider()
                         }
                     }
                 }
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             HStack(alignment: .firstTextBaseline) {
-                Text(accounts.isEmpty ? "Add an account to see its usage." : "Switch accounts in the Antigravity usage card.")
+                Text(accounts.isEmpty ? "Sign in to add an account." : "Switch accounts in the usage card.")
                     .settingsDetail()
                 Spacer(minLength: 8)
                 Button(store.refreshing.contains(.antigravity) ? "Finding…" : "Find accounts") {
