@@ -29,7 +29,7 @@ Agent Notch's third circle is Cursor, and its rings turn green, yellow, and red 
 - Each provider has a fixed color. The color stays put as usage rises.
 - Usage access starts off. Each assistant switch enables usage access and shows its circle. A token goes only to that provider's usage host. The app never refreshes a token itself. When the Grok sign-in expires, it asks the Grok CLI to renew its own sign-in.
 - After a restart, each circle shows its last reading, dimmed and dated, until a new one arrives. When Claude Code's or Codex's sign-in has expired, the card says the numbers update when you next use that tool. When Antigravity is closed, its card says it updates when you next open Antigravity.
-- When a usage endpoint rate-limits, the last good reading stays bright through the cooldown.
+- Claude waits at least two minutes between automatic reads; the other assistants poll every minute. Repeated rate-limit responses increase the retry wait up to 15 minutes, then polling resumes automatically. The last good reading stays bright for five minutes before dimming.
 - A click refreshes only the circle you hit.
 - The mascot stays still while you are away.
 - Downloads from this fork's Releases update themselves from this fork's own feed. Builds you make yourself in Xcode do not check for updates.
