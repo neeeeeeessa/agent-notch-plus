@@ -16,19 +16,32 @@ struct TooltipCard: View {
     let tailCenter: CGFloat
     /// The reading is older because the owning tool's sign-in expired, not because a read failed.
     var awaitingOwnerTool = false
+    var accounts: [AntigravityAccounts.Account] = []
+    @Binding var selectedAccountKey: String?
+    init(id: ProviderID, status: ProviderStatus, direction: TooltipDirection, tailCenter: CGFloat,
+         awaitingOwnerTool: Bool = false, accounts: [AntigravityAccounts.Account] = [],
+         selectedAccountKey: Binding<String?> = .constant(nil), refreshAccount: @escaping (String) -> Void = { _ in }) {
+        self.id = id; self.status = status; self.direction = direction; self.tailCenter = tailCenter
+        self.awaitingOwnerTool = awaitingOwnerTool; self.accounts = accounts
+        self._selectedAccountKey = selectedAccountKey; self.refreshAccount = refreshAccount
+    }
+    var refreshAccount: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if id == .antigravity, accounts.count > 1 {
+                accountSelector
+            }
             switch status {
             case .ready(let snapshot, let stale):
-                if id == .antigravity, let account = snapshot.account { note(account) }
+                if id == .antigravity, accounts.count <= 1, let account = accounts.first?.displayName ?? snapshot.account { note(account) }
                 let grokBilling = id == .grokBuild ? snapshot.grokBilling : nil
                 if let grokBilling {
                     grokBillingSection(snapshot: snapshot, billing: grokBilling, stale: stale)
                 } else {
                     ForEach(snapshot.windows) { window in
-                        LimitWindowRow(window: window, color: id.accentColor)
+                        LimitWindowRow(window: window, color: id.accentColor, labelOverride: id == .antigravity ? Self.antigravityLabel(window) : nil)
                             .padding(.top, 6)
                     }
                 }
@@ -80,6 +93,12 @@ struct TooltipCard: View {
         }
     }
 
+    static func antigravityLabel(_ window: LimitWindow) -> String? {
+        guard let span = window.span else { return nil }
+        let pool = window.pool.map { $0 == "3p" ? "Claude + GPT" : $0 } ?? "Gemini"
+        return "\(pool) \(span == .session ? "session" : "weekly")"
+    }
+
     private var header: some View {
         HStack(spacing: 8) {
             ProviderGlyph(id: id)
@@ -95,6 +114,38 @@ struct TooltipCard: View {
                     .foregroundStyle(.white.opacity(0.5))
             }
         }
+    }
+
+    private var accountSelector: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(accounts) { account in
+                        Button { selectedAccountKey = account.id } label: {
+                            Text(verbatim: account.displayName)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(width: (NotchMetrics.tooltipWidth - 2 * NotchMetrics.tooltipPadding - 5) / 2).padding(.vertical, 7)
+                                .foregroundStyle(account.id == selectedAccountKey ? id.accentColor : .white.opacity(0.7))
+                                .background(account.id == selectedAccountKey ? id.accentColor.opacity(0.2) : .white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .help(account.displayName)
+                        .accessibilityAddTraits(account.id == selectedAccountKey ? .isSelected : [])
+                    }
+                }
+            }
+            .frame(height: 30)
+            if let key = selectedAccountKey {
+                HStack {
+                    Text("Selected account usage").foregroundStyle(.white.opacity(0.5))
+                    Spacer()
+                    Button("Refresh") { refreshAccount(key) }.buttonStyle(.plain).foregroundStyle(id.accentColor)
+                }
+                .font(.system(size: 10))
+            }
+        }
+        .padding(.top, 9)
     }
 
     private func note(_ text: Text) -> some View {
@@ -325,6 +376,7 @@ struct LimitWindowRow: View {
     let window: LimitWindow
     let color: Color
     var showsAllowanceLeft: Bool = false
+    var labelOverride: String?
 
     private var usedPercent: Int {
         let scaled = (window.usedFraction * 100).rounded()
@@ -336,7 +388,7 @@ struct LimitWindowRow: View {
     }
 
     private var label: some View {
-        Text(verbatim: window.label)
+        Text(verbatim: labelOverride ?? window.label)
             .font(.system(size: 12))
             .foregroundStyle(.white.opacity(0.85))
             .lineLimit(1)

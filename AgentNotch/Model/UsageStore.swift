@@ -11,6 +11,8 @@ final class UsageStore {
 
     /// Regular polling cadence. Providers are cheap local reads plus one small HTTPS call.
     static let refreshInterval: TimeInterval = 60
+    /// Leave room between successful Claude polls instead of triggering a 429 every other minute.
+    static let claudeRefreshInterval: TimeInterval = 120
 
     /// Anthropic returns 429 when usage is polled again within about two minutes.
     static let rateLimitDefaultCooldown: TimeInterval = 120
@@ -28,6 +30,13 @@ final class UsageStore {
     /// Increments only when a transition is published, so a silent refresh is observable.
     private(set) var limitEventRevision = 0
     var onLimitEvents: ([LimitEvent]) -> Void = { _ in }
+    let antigravityAccounts: AntigravityAccounts
+    private(set) var refreshingAccounts: Set<String> = []
+    /// Result of an explicit discovery attempt, including an empty scan.
+    private(set) var antigravityDiscoveryCount: Int?
+    private(set) var removingAntigravityAccount = false
+    private var accountTasks: [String: Task<Void, Never>] = [:]
+    private var accountRequestIDs: [String: UUID] = [:]
 
     private let providers: [ProviderID: any UsageProvider]
     private let gate = NSLock()
@@ -37,6 +46,8 @@ final class UsageStore {
     private var requestGeneration: [ProviderID: UInt] = [:]
     /// Requests at or after this instant are allowed again. A 429 must not be retried immediately.
     private var cooldownUntil: [ProviderID: Date] = [:]
+    /// Consecutive 429s increase the wait even when the server keeps returning a short Retry-After.
+    private var rateLimitDelay: [ProviderID: TimeInterval] = [:]
     /// Account key the cooldown was recorded for. A missing or nil entry cannot confirm the cooldown.
     private var cooldownBinding: [ProviderID: String?] = [:]
     private var timer: Timer?
@@ -64,9 +75,14 @@ final class UsageStore {
         self.revokeCredential = revokeCredential
         self.now = now
         self.savedReadings = savedReadings
+        self.antigravityAccounts = AntigravityAccounts(defaults: savedReadings)
         _ = defaults
         let enabled = enabledProviders ?? Set(self.providers.keys)
         self.enabledProviders = enabled
+        if !enabled.contains(.antigravity) { antigravityAccounts.clear() }
+        else if let savedReadings {
+            for profile in AntigravityCLI.profiles(defaults: savedReadings) { antigravityAccounts.register(profile) }
+        }
         let saved = loadSavedReadings()
         for id in self.providers.keys {
             if enabled.contains(id), let snapshot = saved[id] {
@@ -78,7 +94,7 @@ final class UsageStore {
         }
     }
 
-    var isRefreshing: Bool { !refreshing.isEmpty }
+    var isRefreshing: Bool { !refreshing.isEmpty || !refreshingAccounts.isEmpty }
 
     func status(for id: ProviderID) -> ProviderStatus {
         statuses[id] ?? .waiting
@@ -116,12 +132,21 @@ final class UsageStore {
             revoke(id)
         }
         for id in providers.keys where current.contains(id) && !previous.contains(id) {
+            if id == .antigravity, let savedReadings {
+                for profile in AntigravityCLI.profiles(defaults: savedReadings) { antigravityAccounts.register(profile) }
+            }
             refresh(id, manual: id == .antigravity)
         }
     }
 
     func refreshAll(manual: Bool = false) {
         for id in providers.keys where isEnabled(id) {
+            if !manual, id == .claude,
+                case .ready(let snapshot, false) = statuses[id],
+                now().timeIntervalSince(snapshot.fetchedAt) < Self.claudeRefreshInterval
+            {
+                continue
+            }
             refresh(id, manual: manual)
         }
     }
@@ -131,6 +156,10 @@ final class UsageStore {
     func refresh(_ id: ProviderID, manual: Bool = false) {
         guard let provider = providers[id] else { return }
         guard isEnabled(id) else { return }
+        if id == .antigravity, let provider = provider as? any AntigravityAccountProvider {
+            refreshAccounts(provider, matching: nil, manual: manual)
+            return
+        }
         if manual { (provider as? AntigravityProvider)?.resetDiscoveryBackoff() }
         if inFlight[id] != nil {
             Self.log.debug("refresh skipped: one already in flight for \(id.rawValue)")
@@ -149,6 +178,7 @@ final class UsageStore {
             if cooldownIsUnconfirmed {
                 statuses[id] = .failed(Self.unconfirmedAccountStatus)
                 cooldownUntil[id] = nil
+                rateLimitDelay[id] = nil
                 cooldownBinding.removeValue(forKey: id)
             } else {
                 // The poll is suppressed, but a reading past the grace window still has to dim.
@@ -200,12 +230,154 @@ final class UsageStore {
         inFlight[id] = nil
         refreshing.remove(id)
         cooldownUntil[id] = nil
+        rateLimitDelay[id] = nil
         cooldownBinding.removeValue(forKey: id)
         statuses[id] = .failed(Self.disconnectedStatus)
         latestLimitEvents.removeAll { $0.provider == id }
         awaitingOwnerTool.remove(id)
         restored.remove(id)
         saveReading(nil, for: id)
+        if id == .antigravity {
+            antigravityDiscoveryCount = nil
+            for task in accountTasks.values { task.cancel() }
+            accountTasks.removeAll()
+            accountRequestIDs.removeAll()
+            refreshingAccounts.removeAll()
+            antigravityAccounts.clear()
+        }
+    }
+
+    func refreshAccount(_ key: String) {
+        guard isEnabled(.antigravity), antigravityAccounts.contains(key),
+              let provider = providers[.antigravity] as? any AntigravityAccountProvider else { return }
+        refreshAccounts(provider, matching: key, manual: true)
+    }
+
+    var canFindAntigravityAccounts: Bool {
+        isEnabled(.antigravity) && !removingAntigravityAccount && inFlight[.antigravity] == nil && accountTasks.isEmpty
+    }
+
+    func findAntigravityAccounts() {
+        guard canFindAntigravityAccounts else { return }
+        antigravityDiscoveryCount = nil
+        antigravityAccounts.readdRemoved()
+        refresh(.antigravity, manual: true)
+    }
+
+    @discardableResult func addedAntigravityAccount(_ profile: AntigravityCLIProfile) -> Bool {
+        guard isEnabled(.antigravity), antigravityAccounts.register(profile) else { return false }
+        Task {
+            await inFlight[.antigravity]?.value
+            refreshAccount(profile.key)
+        }
+        return true
+    }
+
+    func removeSignedInAntigravityAccount(_ key: String, root: URL = AntigravityCLI.root) async throws {
+        guard !removingAntigravityAccount, let id = AntigravityCLI.profileID(key), let savedReadings else { return }
+        removingAntigravityAccount = true
+        defer { removingAntigravityAccount = false; refresh(.antigravity, manual: true) }
+        // Stop every reader before removing its private CLI home. Old callbacks cannot republish.
+        gate.withLock { requestGeneration[.antigravity, default: 0] &+= 1 }
+        let pending = Array(accountTasks.values) + [inFlight[.antigravity]].compactMap { $0 }
+        for task in pending { task.cancel() }
+        for task in pending { await task.value }
+        inFlight[.antigravity] = nil
+        accountTasks.removeAll(); accountRequestIDs.removeAll(); refreshingAccounts.removeAll()
+        refreshing.remove(.antigravity)
+        let home = root.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+        guard root.resolvingSymlinksInPath().standardizedFileURL == root.standardizedFileURL,
+              home.resolvingSymlinksInPath().standardizedFileURL == home.standardizedFileURL else {
+            throw UsageProviderError.unavailable("Account storage changed; the account was not removed")
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: root.path)
+        guard (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+              attributes[.type] as? FileAttributeType == .typeDirectory else {
+            throw UsageProviderError.unavailable("Account storage is not owned by this user")
+        }
+        if FileManager.default.fileExists(atPath: home.path) { try FileManager.default.removeItem(at: home) }
+        let profiles = AntigravityCLI.profiles(defaults: savedReadings).filter { $0.id != id }
+        savedReadings.set(try JSONEncoder().encode(profiles), forKey: AntigravityCLI.profilesKey)
+        removeAccount(key)
+    }
+
+    func accountRefreshTask(for key: String) -> Task<Void, Never>? { accountTasks[key] }
+
+    func removeAccount(_ key: String) {
+        accountTasks[key]?.cancel()
+        accountTasks[key] = nil
+        accountRequestIDs[key] = nil
+        refreshingAccounts.remove(key)
+        antigravityAccounts.remove(key)
+        latestLimitEvents.removeAll { $0.accountKey == key }
+    }
+
+    private func refreshAccounts(_ provider: any AntigravityAccountProvider, matching key: String?, manual: Bool) {
+        guard !removingAntigravityAccount else { return }
+        guard inFlight[.antigravity] == nil else { return }
+        if key == nil, !accountTasks.isEmpty { return }
+        if let key, accountTasks[key] != nil { return }
+        if manual { (provider as? AntigravityProvider)?.resetDiscoveryBackoff() }
+        let token = currentGeneration(.antigravity)
+        let accountGenerations = antigravityAccounts.generations
+        let requestID = UUID()
+        if let key { accountRequestIDs[key] = requestID }
+        if let key { refreshingAccounts.insert(key) } else { refreshing.insert(.antigravity) }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            // Collection callbacks are serialized onto the main actor; results never carry a credential.
+            let batch = AccountBatch()
+            do {
+                try await provider.fetchAccounts(matching: key) { [weak self] snapshot in
+                    await MainActor.run {
+                        guard let self, self.currentGeneration(.antigravity) == token,
+                              self.isEnabled(.antigravity), !Task.isCancelled,
+                              key == nil || snapshot.accountBinding == key else { return }
+                        guard snapshot.id == .antigravity,
+                              let binding = AntigravityAccounts.binding(snapshot) else { return }
+                        guard AntigravityCLI.profileID(binding) == nil || self.antigravityAccounts.contains(binding) else { return }
+                        guard self.antigravityAccounts.generation(for: binding) == (accountGenerations[binding] ?? 0) else { return }
+                        if let key, self.accountRequestIDs[key] != requestID { return }
+                        batch.seen.insert(binding)
+                        let events = self.antigravityAccounts.accept(snapshot)
+                        self.publishAccountEvents(events)
+                        // Keep the legacy provider summary useful for menus without using it for account cards.
+                        self.statuses[.antigravity] = .ready(snapshot, stale: snapshot.sourceIsStale)
+                        self.awaitingOwnerTool.remove(.antigravity)
+                    }
+                }
+            } catch { /* Missing sessions retain a dated account reading below. */ }
+            guard self.currentGeneration(.antigravity) == token, self.isEnabled(.antigravity) else { return }
+            if let key {
+                guard self.accountRequestIDs[key] == requestID,
+                      self.antigravityAccounts.generation(for: key) == (accountGenerations[key] ?? 0) else { return }
+            }
+            if !Task.isCancelled {
+                self.antigravityAccounts.markUnavailable(key, except: batch.seen, generations: accountGenerations)
+            }
+            if let key {
+                self.accountTasks[key] = nil
+                self.accountRequestIDs[key] = nil
+                self.refreshingAccounts.remove(key)
+            } else {
+                self.inFlight[.antigravity] = nil
+                self.refreshing.remove(.antigravity)
+                if manual, !Task.isCancelled { self.antigravityDiscoveryCount = batch.seen.count }
+                if batch.seen.isEmpty {
+                    self.apply(.failure(UsageProviderError.needsAuth("Add an Antigravity account in Settings, or open Antigravity, to update usage")), for: .antigravity)
+                }
+            }
+        }
+        if let key { accountTasks[key] = task } else { inFlight[.antigravity] = task }
+    }
+
+    @MainActor private final class AccountBatch { var seen: Set<String> = [] }
+
+    private func publishAccountEvents(_ events: [LimitEvent]) {
+        guard !events.isEmpty else { return }
+        latestLimitEvents = events
+        limitEventRevision += 1
+        onLimitEvents(events)
     }
 
     private static let unconfirmedAccountStatus =
@@ -217,6 +389,7 @@ final class UsageStore {
         switch outcome {
         case .success(let snapshot):
             cooldownUntil[id] = nil
+            rateLimitDelay[id] = nil
             cooldownBinding.removeValue(forKey: id)
             // An in-flight success can land after the signed-in account changed. Do not publish it.
             if case .key(let k) = providers[id]?.currentAccountBinding(),
@@ -266,7 +439,9 @@ final class UsageStore {
             case UsageProviderError.rateLimited(let retryAfter):
                 let current = now()
                 let requested = retryAfter ?? Self.rateLimitDefaultCooldown
-                let delay = min(max(requested, Self.rateLimitMinCooldown), Self.rateLimitMaxCooldown)
+                let backoff = rateLimitDelay[id].map { $0 * 2 } ?? Self.rateLimitMinCooldown
+                let delay = min(max(requested, backoff), Self.rateLimitMaxCooldown)
+                rateLimitDelay[id] = delay
                 cooldownUntil[id] = current.addingTimeInterval(delay)
                 switch binding {
                 case .key(let k):
