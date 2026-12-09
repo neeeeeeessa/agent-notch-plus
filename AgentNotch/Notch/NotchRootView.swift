@@ -16,7 +16,7 @@ struct NotchRootView: View {
         ZStack(alignment: .topLeading) {
             notchBody(layout)
             pillEyes(layout)
-            if model.providers.isEmpty {
+            if model.slots.isEmpty {
                 if model.isExpanded { chooseAssistants(layout) }
             } else {
                 cells(layout)
@@ -28,7 +28,7 @@ struct NotchRootView: View {
         .frame(width: model.panelSize.width, height: model.panelSize.height, alignment: .topLeading)
         .animation(.spring(duration: 0.42, bounce: 0.22), value: model.isExpanded)
         .animation(.spring(duration: 0.3, bounce: 0.2), value: model.isOrbHovered)
-        .animation(.spring(duration: 0.28, bounce: 0.18), value: model.hoveredProvider)
+        .animation(.spring(duration: 0.28, bounce: 0.18), value: model.hoveredSlot)
     }
 
     private func notchBody(_ layout: NotchLayout) -> some View {
@@ -70,17 +70,18 @@ struct NotchRootView: View {
     }
 
     private func cells(_ layout: NotchLayout) -> some View {
-        ForEach(Array(model.providers.enumerated()), id: \.element) { index, id in
+        ForEach(Array(model.slots.enumerated()), id: \.element) { index, slot in
             let rect = layout.cellRect(index)
             ProviderCell(
-                id: id,
-                status: model.status(for: id),
-                spinTurns: model.spinTurns[id] ?? 0
+                id: slot.vendor,
+                status: model.status(for: slot),
+                spinTurns: model.spinTurnsBySlot[slot] ?? 0,
+                accountBadge: model.vendorBadgeIndex(for: slot)
             )
             .frame(width: rect.width, height: rect.height)
             // Bound the click target to the cell frame before position expands layout across the panel.
             .contentShape(Rectangle())
-            .onTapGesture { model.cellClicked(id) }
+            .onTapGesture { model.cellClicked(slot) }
             .position(x: rect.midX, y: rect.midY)
             .opacity(expansion)
             .scaleEffect(0.6 + 0.4 * expansion, anchor: layout.edge.anchorAtEdge)
@@ -132,14 +133,15 @@ struct NotchRootView: View {
 
     @ViewBuilder
     private func tooltip(_ layout: NotchLayout) -> some View {
-        if model.isExpanded, let id = model.hoveredProvider, let index = model.hoveredIndex {
+        if model.isExpanded, let slot = model.hoveredSlot, let index = model.hoveredIndex {
             let rect = tooltipRect(layout, index: index)
             TooltipCard(
-                id: id,
-                status: model.status(for: id),
+                id: slot.vendor,
+                status: model.status(for: slot),
                 direction: layout.tooltipDirection,
                 tailCenter: layout.isStacked ? layout.ringCenter(index).y - rect.minY : layout.tooltipTailCenter(for: index),
-                awaitingOwnerTool: model.isAwaitingOwnerTool(id)
+                awaitingOwnerTool: model.isAwaitingOwnerTool(slot),
+                isAddedAccount: !slot.isPrimary
             )
             .frame(width: rect.width)
             .onGeometryChange(for: CGFloat.self) {
@@ -151,7 +153,7 @@ struct NotchRootView: View {
             .opacity(recordedTooltip ?? 1)
             .position(x: rect.midX, y: rect.midY)
             .transition(.scale(scale: 0.86, anchor: layout.edge.anchorAtEdge).combined(with: .opacity))
-            .id(id)
+            .id(slot)
         }
     }
 }
@@ -228,6 +230,7 @@ struct ProviderCell: View {
     let id: ProviderID
     let status: ProviderStatus
     let spinTurns: Int
+    var accountBadge: Int? = nil
 
     private var headline: LimitWindow? { status.snapshot?.headline }
     private var dimmed: Bool { headline == nil || status.isStale }
@@ -267,6 +270,12 @@ struct ProviderCell: View {
                     .opacity(dimmed ? 0.42 : 1)
             }
             .frame(width: NotchMetrics.ringDiameter, height: NotchMetrics.ringDiameter)
+            .overlay(alignment: .topLeading) {
+                if let accountBadge {
+                    AccountIndexPill(index: accountBadge, color: id.accentColor, dimmed: status.isStale)
+                        .offset(x: -4, y: -2)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if activeResetCount > 0 {
                     ResetCountPill(
@@ -311,6 +320,25 @@ struct ProviderCell: View {
                 .fill(.white)
                 .frame(width: 12, height: 2)
         }
+    }
+}
+
+/// Compact account index badge when multiple accounts of the same vendor are shown.
+struct AccountIndexPill: View {
+    let index: Int
+    let color: Color
+    var dimmed: Bool = false
+
+    var body: some View {
+        Text(verbatim: "\(index)")
+            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(.white.opacity(0.92))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(.black))
+            .overlay(Capsule().stroke(color.opacity(0.6), lineWidth: 1))
+            .opacity(dimmed ? 0.55 : 1)
     }
 }
 

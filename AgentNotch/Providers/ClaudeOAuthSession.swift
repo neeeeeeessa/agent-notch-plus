@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 nonisolated struct ClaudeOAuthSession: Codable, Equatable, Sendable {
@@ -30,6 +31,21 @@ nonisolated enum ClaudeOAuthStore {
     static let service = "io.github.neeeeeeessa.AgentNotchPlus.claude-oauth"
     static let account = "claude"
     static let claudeCodeService = "Claude Code-credentials"
+    static func normalizedConfigPath(_ directory: URL) -> String {
+        let path = directory.standardizedFileURL.path.precomposedStringWithCanonicalMapping
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    static func keychainService(forConfigDirectory directory: URL?) -> String {
+        guard let directory else { return claudeCodeService }
+        let hash = SHA256.hash(data: Data(normalizedConfigPath(directory).utf8))
+        return claudeCodeService + "-" + hash.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isClaudeCredentialsService(_ service: String) -> Bool {
+        service == claudeCodeService || Keychain.slot(for: service)?.vendor == .claude
+    }
+
     private static let skipImportKey = "skipClaudeCodeImport"
 
     static var skipClaudeCodeImport: Bool {

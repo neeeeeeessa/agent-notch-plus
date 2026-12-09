@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -172,6 +173,210 @@ struct GrokProvidersTests {
         #expect(runs.value == 2)
     }
 
+    private func jwt(sub: String?, email: String? = nil) -> String {
+        func b64(_ s: String) -> String {
+            Data(s.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        var pairs = [#""exp":4070908800"#]
+        if let sub { pairs.append(#""sub":"\#(sub)""#) }
+        if let email { pairs.append(#""email":"\#(email)""#) }
+        return "\(b64(#"{"alg":"none"}"#)).\(b64("{\(pairs.joined(separator: ","))}")).sig"
+    }
+
+    @Test func cursorSessionDetectionAcceptsTrustedIssuerHashesSubjectAndIgnoresLegacyExpired() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("auth.json")
+        let token = jwt(sub: "user-456")
+        let validBody = """
+            {
+              "https://auth.x.ai::old":{"key":"old","expires_at":"2000-01-01T00:00:00Z"},
+              "cursor::session":{
+                "key":"\(token)",
+                "refresh_token":"refresh-secret",
+                "auth_mode":"oidc",
+                "oidc_issuer":"https://cursor.com",
+                "user_id":"fallback-id",
+                "email":"person@example.com"
+              }
+            }
+            """
+        try Data(validBody.utf8).write(to: url)
+        let info = try #require(GrokBuildAuth.cursorSessionInfo(from: url))
+        let expected = SHA256.hash(data: Data("grok-cursor-sub:user-456".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        #expect(info.accountKey == expected)
+        #expect(info.email == "person@example.com")
+        #expect(!String(describing: info).contains("refresh-secret"))
+        #expect(!String(describing: info).contains(token))
+        #expect(GrokBuildAuth.hasUsableSignIn(at: url, now: Date(timeIntervalSince1970: 1_700_000_000)))
+
+        let subdomainAndUserID = """
+            {"cursor::session":{"key":"opaque-token","auth_mode":"oidc","oidc_issuer":"https://api.cursor.com","user_id":"user-789"}}
+            """
+        try Data(subdomainAndUserID.utf8).write(to: url)
+        let subInfo = try #require(GrokBuildAuth.cursorSessionInfo(from: url))
+        let subExpected = SHA256.hash(data: Data("grok-cursor-sub:user-789".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        #expect(subInfo.accountKey == subExpected)
+
+        let rejected = [
+            #"{"cursor::session":{"key":"t","auth_mode":"web_login","oidc_issuer":"https://cursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"grok","oidc_issuer":"https://cursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","oidc_issuer":"https://cursor.com"}}"#,
+            #"{"cursor::session":{"key":"","auth_mode":"oidc","oidc_issuer":"https://cursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"http://cursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"https://cursor.com.evil"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"https://notcursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"https://user@cursor.com"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"https://cursor.com:8443"}}"#,
+            #"{"cursor::session":{"key":"t","auth_mode":"oidc","oidc_issuer":"https://cursor.com?x=1"}}"#,
+        ]
+        for body in rejected {
+            try Data(body.utf8).write(to: url)
+            #expect(GrokBuildAuth.cursorSessionInfo(from: url) == nil)
+            #expect(GrokBuildAuth.hasUsableSignIn(at: url, now: Date(timeIntervalSince1970: 1_700_000_000)) == false)
+        }
+    }
+
+    @Test func cliUsageParserHandlesPlanPeriodsPayAsYouGoAndNonOkStatuses() throws {
+        let weekly = """
+            {"status":"ok","plan":"Pro","period":"weekly","usedPercent":36.5,"resetsAt":"2099-01-08T00:00:00Z","payAsYouGo":{"mode":"limited","usedCents":1250,"limitCents":5000}}
+            """
+        let parsedWeekly = try GrokBuildUsage.parseCLIUsage(Data(weekly.utf8))
+        #expect(parsedWeekly.tier == "Pro")
+        #expect(parsedWeekly.windows.count == 1)
+        #expect(parsedWeekly.windows[0].label == "Weekly allowance")
+        #expect(parsedWeekly.windows[0].span == .weekly)
+        #expect(abs(parsedWeekly.windows[0].usedFraction - 0.365) < 0.0001)
+        #expect(parsedWeekly.windows[0].resetsAt == JSONDate.parse("2099-01-08T00:00:00Z"))
+        #expect(parsedWeekly.billing.periodIsWeekly == true)
+        #expect(parsedWeekly.billing.onDemandEnabled == true)
+        #expect(parsedWeekly.billing.onDemandUsedCents == 1250)
+        #expect(parsedWeekly.billing.onDemandCapCents == 5000)
+
+        let monthly = """
+            {"status":"ok","plan":"SUBSCRIPTION_TIER_SUPER_GROK","period":"monthly","usedPercent":115.5,"resetsAtMs":2000000000000,"payAsYouGo":{"mode":"disabled"}}
+            """
+        let parsedMonthly = try GrokBuildUsage.parseCLIUsage(Data(monthly.utf8))
+        #expect(parsedMonthly.tier == "Super grok")
+        #expect(parsedMonthly.windows[0].label == "Monthly allowance")
+        #expect(parsedMonthly.windows[0].span == nil)
+        #expect(abs(parsedMonthly.windows[0].usedFraction - 1.155) < 0.0001)
+        #expect(parsedMonthly.windows[0].resetsAt == Date(timeIntervalSince1970: 2_000_000_000))
+        #expect(parsedMonthly.billing.periodIsWeekly == false)
+        #expect(parsedMonthly.billing.onDemandEnabled == false)
+        #expect(parsedMonthly.billing.onDemandUsedCents == nil)
+        #expect(parsedMonthly.billing.onDemandCapCents == nil)
+
+        for unlimitedMode in ["unlimited", "noPersonalLimit"] {
+            let body = #"{"status":"ok","plan":"<b>evil</b>","usedPercent":12,"payAsYouGo":{"mode":"\#(unlimitedMode)","usedCents":"320"}}"#
+            let parsed = try GrokBuildUsage.parseCLIUsage(Data(body.utf8))
+            #expect(parsed.tier == nil)
+            #expect(parsed.windows[0].label == "Allowance")
+            #expect(parsed.billing.onDemandEnabled == true)
+            #expect(parsed.billing.onDemandUsedCents == 320)
+            #expect(parsed.billing.onDemandCapCents == nil)
+        }
+
+        let unknownPayg = """
+            {"status":"ok","usedPercent":0,"payAsYouGo":{"mode":"unknown","usedCents":true,"limitCents":-1}}
+            """
+        let parsedUnknown = try GrokBuildUsage.parseCLIUsage(Data(unknownPayg.utf8))
+        #expect(parsedUnknown.billing.onDemandEnabled == nil)
+        #expect(parsedUnknown.billing.onDemandUsedCents == nil)
+        #expect(parsedUnknown.billing.onDemandCapCents == nil)
+
+        for bad in [
+            #"{"status":"ok","usedPercent":true}"#,
+            #"{"status":"ok","usedPercent":-1}"#,
+            #"{"status":"ok"}"#,
+            #"{"status":"managedByTeam"}"#,
+            #"{"status":"apiKey"}"#,
+            #"{"status":"modelEndpoint"}"#,
+            #"{"status":"selfMetered"}"#,
+            #"{"status":"noBillingData"}"#,
+            #"{"status":"unexpected"}"#,
+            #"{}"#,
+        ] {
+            #expect(throws: UsageProviderError.self) {
+                try GrokBuildUsage.parseCLIUsage(Data(bad.utf8))
+            }
+        }
+    }
+
+    @Test func cursorSessionProviderFetchesViaCLIAndBacksOffAfterAuthFailureUntilFileChangesOrManualReset() async throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("auth.json")
+        let token = jwt(sub: "cursor-user-1", email: "cursor@example.test")
+        try Data("""
+            {"cursor::session":{"key":"\(token)","auth_mode":"oidc","oidc_issuer":"https://cursor.com"}}
+            """.utf8).write(to: url)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+            ofItemAtPath: url.path
+        )
+
+        let clock = Counter()
+        let calls = Counter()
+        let shouldFailAuth = Flag()
+        let renewal = GrokCLIRenewal(clock: { Date(timeIntervalSince1970: Double(clock.value)) })
+        let sampleCLI = """
+            {"status":"ok","plan":"Pro","period":"weekly","usedPercent":25,"resetsAt":"2099-01-08T00:00:00Z","payAsYouGo":{"mode":"disabled"}}
+            """
+        let provider = GrokBuildProvider(authURL: url, renewal: renewal) {
+            calls.increment()
+            if shouldFailAuth.value {
+                throw UsageProviderError.needsAuth(GrokBuildAuth.needsSignIn)
+            }
+            return Data(sampleCLI.utf8)
+        }
+
+        let snapshot = try await provider.fetch()
+        #expect(calls.value == 1)
+        #expect(snapshot.account == "cursor@example.test")
+        #expect(snapshot.plan == "Pro")
+        #expect(snapshot.windows.first?.label == "Weekly allowance")
+        #expect(abs((snapshot.windows.first?.usedFraction ?? 0) - 0.25) < 0.0001)
+        #expect(snapshot.grokBilling?.onDemandEnabled == false)
+        let expectedBinding = SHA256.hash(data: Data("grok-cursor-sub:cursor-user-1".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        #expect(snapshot.accountBinding == expectedBinding)
+
+        shouldFailAuth.set(true)
+        await expectSignInAsync { _ = try await provider.fetch() }
+        #expect(calls.value == 2)
+
+        // Repeated poll within minInterval with unchanged file skips CLI invocation.
+        await expectSignInAsync { _ = try await provider.fetch() }
+        #expect(calls.value == 2)
+
+        // Modifying auth.json clears backoff immediately.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_800_000_000)],
+            ofItemAtPath: url.path
+        )
+        await expectSignInAsync { _ = try await provider.fetch() }
+        #expect(calls.value == 3)
+
+        // Manual reset clears backoff immediately.
+        await expectSignInAsync { _ = try await provider.fetch() }
+        #expect(calls.value == 3)
+        provider.resetManualBackoff()
+        await expectSignInAsync { _ = try await provider.fetch() }
+        #expect(calls.value == 4)
+
+        // Advancing past minInterval allows another attempt and clears backoff on success.
+        shouldFailAuth.set(false)
+        clock.add(Int(GrokCLIRenewal.minInterval))
+        let recovered = try await provider.fetch()
+        #expect(calls.value == 5)
+        #expect(recovered.plan == "Pro")
+    }
+
     private func expectSignInAsync(_ body: () async throws -> Void) async {
         do {
             try await body()
@@ -190,4 +395,11 @@ private nonisolated final class Counter: @unchecked Sendable {
     var value: Int { lock.withLock { count } }
     func increment() { add(1) }
     func add(_ amount: Int) { lock.withLock { count += amount } }
+}
+
+private nonisolated final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool { lock.withLock { flag } }
+    func set(_ newValue: Bool) { lock.withLock { flag = newValue } }
 }

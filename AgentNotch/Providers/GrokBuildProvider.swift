@@ -1,13 +1,13 @@
-import CryptoKit
 import Foundation
 
 // Portions adapted from Codenotch, Copyright (c) 2026 Vinz, MIT License.
 // Upstream pinned at https://github.com/vinzdg/codenotch/commit/6522e9f3ee0fe35d46e428b441e6e80b586eacbb
 // The bundled notice is AgentNotch/Resources/Codenotch-LICENSE.txt.
-// Access tokens are request-scoped. Refresh tokens, client ids, and email are not read or stored.
+// Access tokens are request-scoped. Refresh tokens are left to the CLI. Account labels stay in RAM.
 
-enum GrokBuildAuth {
+nonisolated enum GrokBuildAuth {
     static let trustedIssuer = "https://auth.x.ai"
+    static let cursorSessionKey = "cursor::session"
     static let needsSignIn = "Sign in with the Grok CLI to read Grok usage"
     static let maxBytes = 256 * 1024
 
@@ -18,45 +18,81 @@ enum GrokBuildAuth {
         var accountKey: String? = nil
     }
 
+    struct CursorSessionInfo: Equatable, Sendable {
+        var accountKey: String?
+        var email: String?
+    }
+
     static var defaultAuthURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok/auth.json")
     }
 
     static func load(from url: URL, now: Date = Date()) throws -> Session {
-        let data = try readFile(at: url)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let entry = try liveEntry(from: url, now: now)
+        return Session(accessToken: entry.token, expiresAt: entry.expires, accountKey: accountKey(for: entry.token))
+    }
+
+    static func accountEmail(from url: URL, now: Date = Date(), matchingToken: String? = nil) -> String? {
+        guard let entry = try? liveEntry(from: url, now: now),
+            matchingToken == nil || entry.token == matchingToken else { return nil }
+        return AccountIdentity.text(entry.fields["email"])
+    }
+
+    static func isTrustedCursorEntry(_ entry: [String: Any]) -> Bool {
+        guard let token = entry["key"] as? String, !token.isEmpty else { return false }
+        guard (entry["auth_mode"] as? String) == "oidc" else { return false }
+        guard let issuer = entry["oidc_issuer"] as? String,
+            let components = URLComponents(string: issuer),
+            components.scheme?.lowercased() == "https",
+            components.user == nil,
+            components.password == nil,
+            components.port == nil,
+            components.query == nil,
+            components.fragment == nil,
+            let host = components.host?.lowercased(),
+            host == "cursor.com" || (host.hasSuffix(".cursor.com") && host.count > ".cursor.com".count)
+        else { return false }
+        return true
+    }
+
+    static func cursorSessionInfo(from url: URL) -> CursorSessionInfo? {
+        guard let data = AccountPaths.readOwnedFile(url, limit: maxBytes),
+            let root = try? ProviderJSON.object(data),
+            let entry = root[cursorSessionKey] as? [String: Any],
+            isTrustedCursorEntry(entry),
+            let token = entry["key"] as? String
+        else { return nil }
+        let claims = AccountIdentity.jwtClaims(token)
+        let subject = AccountIdentity.text(claims?["sub"]) ?? AccountIdentity.text(entry["user_id"])
+        let accountKey = subject.map { AccountIdentity.digest("grok-cursor-sub:\($0)") }
+        let email = AccountIdentity.text(entry["email"]) ?? AccountIdentity.text(claims?["email"])
+        return CursorSessionInfo(accountKey: accountKey, email: email)
+    }
+
+    static func hasUsableSignIn(at url: URL, now: Date = Date()) -> Bool {
+        cursorSessionInfo(from: url) != nil || (try? load(from: url, now: now)) != nil
+    }
+
+    private static func liveEntry(from url: URL, now: Date) throws -> (token: String, expires: Date, fields: [String: Any]) {
+        guard let data = AccountPaths.readOwnedFile(url, limit: maxBytes), let root = try? ProviderJSON.object(data) else {
             throw UsageProviderError.needsAuth(needsSignIn)
         }
-        let live = root.compactMap { key, value -> Session? in
-            guard let entry = value as? [String: Any], isTrusted(key: key, entry: entry) else { return nil }
-            guard let token = entry["key"] as? String, !token.isEmpty else { return nil }
-            guard let expiresAt = expiry(entry["expires_at"]), expiresAt > now else { return nil }
-            return Session(accessToken: token, expiresAt: expiresAt, accountKey: accountKey(for: token))
+        let live = root.compactMap { key, value -> (String, Date, [String: Any])? in
+            guard let entry = value as? [String: Any], isTrusted(key: key, entry: entry),
+                let token = entry["key"] as? String, !token.isEmpty,
+                let expiresAt = expiry(entry["expires_at"]), expiresAt > now else { return nil }
+            return (token, expiresAt, entry)
         }
-        guard live.count == 1, let session = live.first else {
+        guard live.count == 1, let entry = live.first else {
             throw UsageProviderError.needsAuth(needsSignIn)
         }
-        return session
+        return entry
     }
 
     /// Hash only, so a subject from the access token never sits in the session or the UI.
     static func accountKey(for accessToken: String) -> String? {
-        let parts = accessToken.components(separatedBy: ".")
-        guard parts.count == 3 else { return nil }
-        guard let payload = base64URLDecode(parts[1]) else { return nil }
-        guard let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
-        guard let sub = object["sub"] as? String, !sub.isEmpty else { return nil }
-        let digest = SHA256.hash(data: Data("grok-sub:\(sub)".utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func base64URLDecode(_ text: String) -> Data? {
-        var padded = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let remainder = padded.count % 4
-        if remainder > 0 {
-            padded.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: padded)
+        guard let sub = AccountIdentity.text(AccountIdentity.jwtClaims(accessToken)?["sub"]) else { return nil }
+        return AccountIdentity.digest("grok-sub:\(sub)")
     }
 
     static func isTrusted(key: String, entry: [String: Any]) -> Bool {
@@ -80,23 +116,10 @@ enum GrokBuildAuth {
         return Date(timeIntervalSince1970: seconds)
     }
 
-    private static func readFile(at url: URL) throws -> Data {
-        let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
-        if values?.isSymbolicLink == true { throw UsageProviderError.needsAuth(needsSignIn) }
-        guard values?.isRegularFile == true else { throw UsageProviderError.needsAuth(needsSignIn) }
-        if let size = values?.fileSize, size > maxBytes { throw UsageProviderError.needsAuth(needsSignIn) }
-        let data: Data
-        do {
-            data = try Data(contentsOf: url, options: [.uncached])
-        } catch {
-            throw UsageProviderError.needsAuth(needsSignIn)
-        }
-        guard data.count <= maxBytes else { throw UsageProviderError.needsAuth(needsSignIn) }
-        return data
-    }
+
 }
 
-enum GrokBuildUsage {
+nonisolated enum GrokBuildUsage {
     /// Headline is only `creditUsagePercent`. Product rows are a breakdown, never a stand-in for that total.
     static func parse(_ data: Data) throws -> (windows: [LimitWindow], billing: GrokBilling, tier: String?) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -135,6 +158,91 @@ enum GrokBuildUsage {
         )
         let tier = (root["subscription_tier"] as? String).flatMap(tierPhrase)
         return ([window], billing, tier)
+    }
+
+    static func parseCLIUsage(_ data: Data) throws -> (windows: [LimitWindow], billing: GrokBilling, tier: String?) {
+        guard let root = try? ProviderJSON.object(data),
+            let status = root["status"] as? String
+        else { throw UsageProviderError.badResponse("unreadable Grok CLI usage") }
+
+        switch status {
+        case "ok":
+            guard let overall = percentPoints(root["usedPercent"]) else {
+                throw UsageProviderError.unavailable("Grok usage did not report overall usage")
+            }
+            let period = (root["period"] as? String)?.lowercased()
+            let label: String
+            let span: LimitWindow.Span?
+            let periodIsWeekly: Bool?
+            switch period {
+            case "weekly":
+                label = "Weekly allowance"
+                span = .weekly
+                periodIsWeekly = true
+            case "monthly":
+                label = "Monthly allowance"
+                span = nil
+                periodIsWeekly = false
+            default:
+                label = "Allowance"
+                span = nil
+                periodIsWeekly = nil
+            }
+            let resetsAt = date(root["resetsAt"] ?? root["resetsAtMs"])
+            let window = LimitWindow(
+                id: "credits",
+                label: label,
+                usedFraction: overall / 100,
+                resetsAt: resetsAt,
+                span: span
+            )
+            let tier = cliPlanName(root["plan"])
+            let payAsYouGo = root["payAsYouGo"] as? [String: Any]
+            let onDemandEnabled: Bool?
+            let onDemandUsedCents: Int64?
+            let onDemandCapCents: Int64?
+            switch payAsYouGo?["mode"] as? String {
+            case "disabled":
+                onDemandEnabled = false
+                onDemandUsedCents = nil
+                onDemandCapCents = nil
+            case "limited":
+                onDemandEnabled = true
+                onDemandUsedCents = plainCents(payAsYouGo?["usedCents"])
+                onDemandCapCents = plainCents(payAsYouGo?["limitCents"])
+            case "unlimited", "noPersonalLimit":
+                onDemandEnabled = true
+                onDemandUsedCents = plainCents(payAsYouGo?["usedCents"])
+                onDemandCapCents = nil
+            default:
+                onDemandEnabled = nil
+                onDemandUsedCents = nil
+                onDemandCapCents = nil
+            }
+            let billing = GrokBilling(
+                products: [],
+                periodIsWeekly: periodIsWeekly,
+                periodStart: nil,
+                periodEnd: resetsAt,
+                isUnifiedBilling: nil,
+                prepaidBalanceCents: nil,
+                onDemandEnabled: onDemandEnabled,
+                onDemandUsedCents: onDemandUsedCents,
+                onDemandCapCents: onDemandCapCents,
+                topUpMethod: nil
+            )
+            return ([window], billing, tier)
+        case "managedByTeam":
+            throw UsageProviderError.unavailable("Grok usage limits are managed by your team")
+        case "apiKey":
+            throw UsageProviderError.unavailable("Grok API key usage is not reported as a plan allowance")
+        case "modelEndpoint", "selfMetered":
+            throw UsageProviderError.unavailable("Custom model endpoint usage is not reported")
+        case "noBillingData":
+            throw UsageProviderError.unavailable("No Grok billing data available")
+        default:
+            throw UsageProviderError.badResponse("unreadable Grok CLI usage")
+        }
     }
 
     static func humanize(_ name: String) -> String {
@@ -223,9 +331,12 @@ enum GrokBuildUsage {
     private static func cents(_ any: Any?) -> Int64? {
         guard let object = any as? [String: Any] else { return nil }
         if object.isEmpty { return 0 }
-        guard let val = object["val"] else { return nil }
-        if let text = val as? String { return cents(text) }
-        guard let number = val as? NSNumber else { return nil }
+        return plainCents(object["val"])
+    }
+
+    private static func plainCents(_ any: Any?) -> Int64? {
+        if let text = any as? String { return cents(text) }
+        guard let number = any as? NSNumber else { return nil }
         if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
         let value = number.doubleValue
         guard value.isFinite, value >= 0, let exact = Int64(exactly: value) else { return nil }
@@ -254,6 +365,18 @@ enum GrokBuildUsage {
         let body = raw.hasPrefix(prefix) ? String(raw.dropFirst(prefix.count)) : raw
         guard !body.isEmpty else { return nil }
         return phrase(body)
+    }
+
+    private static func cliPlanName(_ any: Any?) -> String? {
+        guard let raw = (any as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !raw.isEmpty, raw.count <= 64
+        else { return nil }
+        let hasForbidden = raw.unicodeScalars.contains { scalar in
+            CharacterSet.controlCharacters.contains(scalar) || scalar == "<" || scalar == ">"
+        }
+        guard !hasForbidden else { return nil }
+        if raw.hasPrefix("SUBSCRIPTION_TIER_") { return tierPhrase(raw) }
+        return raw
     }
 
     private static func phrase(_ raw: String) -> String {
@@ -286,15 +409,92 @@ nonisolated final class GrokCLIRenewal: @unchecked Sendable {
 
     private let lock = NSLock()
     private var lastAttempt: Date?
+    private var lastCLIAuthFailure: (at: Date, modDate: Date?, accountKey: String?)?
     private let clock: @Sendable () -> Date
-    private let runCLI: @Sendable () -> Void
+    private let runCLI: (@Sendable () -> Void)?
+    private let grokHome: URL?
 
     init(
         clock: @escaping @Sendable () -> Date = { Date() },
-        runCLI: @escaping @Sendable () -> Void = { GrokCLIRenewal.runModelsCommand() }
+        runCLI: (@Sendable () -> Void)? = nil,
+        grokHome: URL? = nil
     ) {
         self.clock = clock
         self.runCLI = runCLI
+        self.grokHome = grokHome
+    }
+
+    private static func modificationDate(of url: URL) -> Date? {
+        var copy = url
+        copy.removeAllCachedResourceValues()
+        return try? copy.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    func shouldSkipCLIUsage(authURL: URL, accountKey: String?) -> Bool {
+        let now = clock()
+        let modDate = Self.modificationDate(of: authURL)
+        return lock.withLock {
+            guard let failure = lastCLIAuthFailure else { return false }
+            return now.timeIntervalSince(failure.at) < Self.minInterval
+                && failure.modDate == modDate
+                && failure.accountKey == accountKey
+        }
+    }
+
+    func recordCLIUsageAuthFailure(authURL: URL, accountKey: String?) {
+        let now = clock()
+        let modDate = Self.modificationDate(of: authURL)
+        lock.withLock {
+            lastCLIAuthFailure = (at: now, modDate: modDate, accountKey: accountKey)
+        }
+    }
+
+    func clearCLIUsageAuthFailure() {
+        lock.withLock { lastCLIAuthFailure = nil }
+    }
+
+    func resetCLIUsageBackoff() {
+        clearCLIUsageAuthFailure()
+    }
+
+    /// Reads plan usage via Grok 2.0+'s official `grok usage --json` command, leaving refresh tokens to the CLI.
+    func fetchCLIUsage(authMessage: String) async throws -> Data {
+        #if AGENTNOTCH_DEMO
+        throw UsageProviderError.unavailable("Demo mode does not access accounts")
+        #else
+        guard let exe = VendorAccountLoginRunner.executable(in: Self.candidatePaths) else {
+            throw UsageProviderError.unavailable("Install the Grok CLI to read Grok usage.")
+        }
+        var env = VendorAccountLoginRunner.basicEnvironment
+        env["GROK_SHARED_DAEMON"] = "0"
+        let cwd: URL
+        if let grokHome {
+            env["GROK_HOME"] = grokHome.path
+            cwd = grokHome
+        } else {
+            let defaultDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".grok", isDirectory: true)
+            cwd = FileManager.default.fileExists(atPath: defaultDir.path) ? defaultDir : FileManager.default.temporaryDirectory
+        }
+        let result = try await AccountCLI.capture(exe, ["usage", "--json"], in: cwd, env: env, timeout: .seconds(45))
+        if result.status == 0 {
+            return result.stdout
+        }
+        let stderr = String(decoding: result.stderr, as: UTF8.self).lowercased()
+        if stderr.contains("not signed in")
+            || stderr.contains("rejected or has expired")
+            || stderr.contains("run `grok login`")
+            || stderr.contains("not logged in")
+        {
+            throw UsageProviderError.needsAuth(authMessage)
+        }
+        if stderr.contains("timed out") {
+            throw UsageProviderError.unavailable("Timed out reading Grok usage.")
+        }
+        if stderr.contains("can't show your plan's usage") || stderr.contains("can't report usage") {
+            throw UsageProviderError.unavailable("This Grok CLI version cannot report plan usage.")
+        }
+        throw UsageProviderError.badResponse("Grok CLI failed (exit \(result.status)).")
+        #endif
     }
 
     /// Returns false when an attempt already ran inside `minInterval`.
@@ -306,8 +506,19 @@ nonisolated final class GrokCLIRenewal: @unchecked Sendable {
             return true
         }
         guard allowed else { return false }
-        let run = runCLI
-        await Task.detached { run() }.value
+        if let runCLI {
+            await Task.detached { runCLI() }.value
+        } else if let grokHome {
+            #if !AGENTNOTCH_DEMO
+            if let exe = VendorAccountLoginRunner.executable(in: Self.candidatePaths) {
+                var env = VendorAccountLoginRunner.basicEnvironment
+                env["GROK_HOME"] = grokHome.path
+                try? await AccountCLI.run(exe, ["models"], in: grokHome, env: env, timeout: .seconds(30))
+            }
+            #endif
+        } else {
+            await Task.detached { Self.runModelsCommand() }.value
+        }
         return true
     }
 
@@ -326,31 +537,91 @@ nonisolated final class GrokCLIRenewal: @unchecked Sendable {
 
 /// Reads the shared Grok allowance with the CLI access token. Never reads the refresh token;
 /// an expired token is renewed by the CLI itself through `GrokCLIRenewal`.
-struct GrokBuildProvider: UsageProvider {
+nonisolated struct GrokBuildProvider: UsageProvider {
     var id: ProviderID { .grokBuild }
+    var slot: AccountSlotID
     var authURL: URL
     var renewal: GrokCLIRenewal
+    var cliUsageFetch: (@Sendable () async throws -> Data)?
 
     static let billingURL = URL(string: ProviderHTTP.grokBuildBillingURL)!
 
-    init(authURL: URL = GrokBuildAuth.defaultAuthURL, renewal: GrokCLIRenewal = .shared) {
+    init(
+        authURL: URL = GrokBuildAuth.defaultAuthURL,
+        renewal: GrokCLIRenewal = .shared,
+        slot: AccountSlotID = .primary(.grokBuild),
+        cliUsageFetch: (@Sendable () async throws -> Data)? = nil
+    ) {
+        self.slot = slot
         self.authURL = authURL
         self.renewal = renewal
+        self.cliUsageFetch = cliUsageFetch
+    }
+
+    private var authMessage: String {
+        slot.isPrimary ? GrokBuildAuth.needsSignIn : "Sign in to Grok in Settings to update your usage"
     }
 
     func currentAccountBinding() -> AccountBindingCheck {
-        .key((try? GrokBuildAuth.load(from: authURL))?.accountKey)
+        if let cursor = GrokBuildAuth.cursorSessionInfo(from: authURL) {
+            return .key(cursor.accountKey)
+        }
+        return .key((try? GrokBuildAuth.load(from: authURL))?.accountKey)
+    }
+
+    func resetManualBackoff() {
+        renewal.resetCLIUsageBackoff()
     }
 
     /// The saved session, or the one the CLI writes after renewing an expired token.
     func session() async throws -> GrokBuildAuth.Session {
         if let session = try? GrokBuildAuth.load(from: authURL) { return session }
+        if !slot.isPrimary && !FileManager.default.fileExists(atPath: authURL.path) {
+            throw UsageProviderError.needsAuth(authMessage)
+        }
         _ = await renewal.renew()
         return try GrokBuildAuth.load(from: authURL)
     }
 
+    @concurrent
     func fetch() async throws -> ProviderSnapshot {
-        let session = try await session()
+        if let cursor = GrokBuildAuth.cursorSessionInfo(from: authURL) {
+            if renewal.shouldSkipCLIUsage(authURL: authURL, accountKey: cursor.accountKey) {
+                throw UsageProviderError.needsAuth(authMessage)
+            }
+            let data: Data
+            do {
+                if let cliUsageFetch {
+                    data = try await cliUsageFetch()
+                } else {
+                    data = try await renewal.fetchCLIUsage(authMessage: authMessage)
+                }
+            } catch UsageProviderError.needsAuth(let message) {
+                renewal.recordCLIUsageAuthFailure(authURL: authURL, accountKey: cursor.accountKey)
+                throw UsageProviderError.needsAuth(slot.isPrimary ? message : authMessage)
+            }
+            renewal.clearCLIUsageAuthFailure()
+            let parsed = try GrokBuildUsage.parseCLIUsage(data)
+            let current = GrokBuildAuth.cursorSessionInfo(from: authURL)
+            return ProviderSnapshot(
+                id: id,
+                account: current?.email ?? cursor.email,
+                plan: parsed.tier,
+                windows: parsed.windows,
+                fetchedAt: Date(),
+                sourceIsStale: false,
+                grokBilling: parsed.billing,
+                accountBinding: current?.accountKey ?? cursor.accountKey
+            )
+        }
+
+        let session: GrokBuildAuth.Session
+        do {
+            session = try await self.session()
+        } catch UsageProviderError.needsAuth(let message) {
+            throw UsageProviderError.needsAuth(slot.isPrimary ? message : authMessage)
+        }
+        let account = GrokBuildAuth.accountEmail(from: authURL, matchingToken: session.accessToken)
         let data = try await ProviderHTTP.get(
             url: Self.billingURL,
             headers: [
@@ -358,12 +629,12 @@ struct GrokBuildProvider: UsageProvider {
                 "X-XAI-Token-Auth": "xai-grok-cli",
                 "Accept": "application/json",
             ],
-            authFailed: GrokBuildAuth.needsSignIn
+            authFailed: authMessage
         )
         let parsed = try GrokBuildUsage.parse(data)
         return ProviderSnapshot(
             id: id,
-            account: nil,
+            account: account,
             plan: parsed.tier,
             windows: parsed.windows,
             fetchedAt: Date(),

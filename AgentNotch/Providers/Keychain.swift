@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Security
 import os
+import Synchronization
 
 /// RAM-only approved sign-in. One generation per service. Tests use a fresh instance.
 /// The process cache dies on exit. Discarded bytes are not securely erased.
@@ -213,7 +214,7 @@ nonisolated enum KeychainCredentialSanitizer {
     /// Rebuilds a parser-compatible blob that keeps only the approved fields.
     nonisolated static func sanitize(service: String, raw: Data, now: Date) throws -> Sanitized {
         switch service {
-        case ClaudeOAuthStore.claudeCodeService:
+        case _ where ClaudeOAuthStore.isClaudeCredentialsService(service):
             guard let session = ClaudeOAuthSession.fromClaudeCodeBlob(raw),
                 !session.accessToken.isEmpty,
                 session.expires > now
@@ -271,9 +272,9 @@ nonisolated enum KeychainAccountResolution: Sendable {
 /// Closures stand in for Security, the Apple tool, and saved consent so tests never touch them.
 nonisolated final class KeychainAccessReader: @unchecked Sendable {
     let sessions: KeychainSessionStore
-    var isApproved: @Sendable (ProviderID) -> Bool
-    var isRefused: @Sendable (ProviderID) -> Bool
-    var setRefused: @Sendable (ProviderID, Bool) -> Void
+    var isApproved: @Sendable (AccountSlotID) -> Bool
+    var isRefused: @Sendable (AccountSlotID) -> Bool
+    var setRefused: @Sendable (AccountSlotID, Bool) -> Void
     var directRead: @Sendable (String, String?, Bool, Bool) throws -> KeychainDirectOutcome
     var resolveAccount: @Sendable (String) throws -> KeychainAccountResolution
     var isKeychainUnlocked: @Sendable () -> Bool
@@ -281,6 +282,28 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
     var now: @Sendable () -> Date
 
     init(
+        sessions: KeychainSessionStore = KeychainSessionStore(),
+        isSlotApproved: @escaping @Sendable (AccountSlotID) -> Bool,
+        isSlotRefused: @escaping @Sendable (AccountSlotID) -> Bool,
+        setSlotRefused: @escaping @Sendable (AccountSlotID, Bool) -> Void,
+        directRead: @escaping @Sendable (String, String?, Bool, Bool) throws -> KeychainDirectOutcome,
+        resolveAccount: @escaping @Sendable (String) throws -> KeychainAccountResolution,
+        isKeychainUnlocked: @escaping @Sendable () -> Bool,
+        toolRead: @escaping @Sendable (String, String) -> Data?,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.sessions = sessions
+        self.isApproved = isSlotApproved
+        self.isRefused = isSlotRefused
+        self.setRefused = setSlotRefused
+        self.directRead = directRead
+        self.resolveAccount = resolveAccount
+        self.isKeychainUnlocked = isKeychainUnlocked
+        self.toolRead = toolRead
+        self.now = now
+    }
+
+    convenience init(
         sessions: KeychainSessionStore = KeychainSessionStore(),
         isApproved: @escaping @Sendable (ProviderID) -> Bool,
         isRefused: @escaping @Sendable (ProviderID) -> Bool,
@@ -291,19 +314,17 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         toolRead: @escaping @Sendable (String, String) -> Data?,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        self.sessions = sessions
-        self.isApproved = isApproved
-        self.isRefused = isRefused
-        self.setRefused = setRefused
-        self.directRead = directRead
-        self.resolveAccount = resolveAccount
-        self.isKeychainUnlocked = isKeychainUnlocked
-        self.toolRead = toolRead
-        self.now = now
+        self.init(
+            sessions: sessions,
+            isSlotApproved: { $0.isPrimary && isApproved($0.vendor) },
+            isSlotRefused: { !$0.isPrimary || isRefused($0.vendor) },
+            setSlotRefused: { if $0.isPrimary { setRefused($0.vendor, $1) } },
+            directRead: directRead, resolveAccount: resolveAccount,
+            isKeychainUnlocked: isKeychainUnlocked, toolRead: toolRead, now: now)
     }
 
     func data(service: String, account: String?, dataProtection: Bool) throws -> Data? {
-        guard let provider = Keychain.provider(for: service) else { return nil }
+        guard let provider = Keychain.slot(for: service) else { return nil }
         guard isApproved(provider), !isRefused(provider) else {
             throw UsageProviderError.needsAuth(Keychain.reconnectMessage)
         }
@@ -354,7 +375,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
 
     /// Explicit Settings read. May prompt. A denial is stored and is not retried through the Apple tool.
     func requestForeground(service: String) throws {
-        guard let provider = Keychain.provider(for: service) else {
+        guard let provider = Keychain.slot(for: service) else {
             throw UsageProviderError.unavailable("Keychain service is not allowlisted")
         }
         guard let ticket = sessions.beginGrant(service: service) else {
@@ -384,7 +405,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
 
     private func rescue(
         ticket: KeychainSessionStore.GrantTicket,
-        provider: ProviderID,
+        provider: AccountSlotID,
         service: String,
         account: String?,
         dataProtection: Bool
@@ -637,7 +658,35 @@ private nonisolated final class ExitSignal: @unchecked Sendable {
 }
 
 nonisolated enum Keychain: Sendable {
-    static let readableServices: Set<String> = ["Claude Code-credentials", "Codex Auth"]
+    private static let isolatedClaudeServices = Mutex<[String: AccountSlotID]>([:])
+
+    static var readableServices: Set<String> {
+        isolatedClaudeServices.withLock { Set($0.keys).union([ClaudeOAuthStore.claudeCodeService, "Codex Auth"]) }
+    }
+
+    @discardableResult
+    static func registerIsolatedClaudeService(_ service: String, for slot: AccountSlotID) -> Bool {
+        guard !slot.isPrimary, slot.vendor == .claude,
+            service.range(of: #"^Claude Code-credentials-[0-9a-f]{8}$"#, options: .regularExpression) == service.startIndex..<service.endIndex
+        else { return false }
+        return isolatedClaudeServices.withLock { services in
+            if let owner = services[service] { return owner == slot }
+            guard !services.values.contains(slot) else { return false }
+            services[service] = slot
+            return true
+        }
+    }
+
+    static func unregisterIsolatedClaudeService(for slot: AccountSlotID) {
+        guard !slot.isPrimary else { return }
+        let service = isolatedClaudeServices.withLock { services -> String? in
+            guard let service = services.first(where: { $0.value == slot })?.key else { return nil }
+            services.removeValue(forKey: service)
+            return service
+        }
+        if let service { access.sessions.discard(service: service) }
+        UserDefaults.standard.removeObject(forKey: refusalKey(slot))
+    }
     static let reconnectMessage =
         "Usage access is remembered. Turn it off, then on, to approve this sign-in again."
     static let grantInProgressMessage = "A usage access request is already in progress"
@@ -647,15 +696,15 @@ nonisolated enum Keychain: Sendable {
     private static let credentialReadLog = Logger(
         subsystem: "local.agentnotch.credentialaccess", category: "readRoute")
     private static let access = KeychainAccessReader(
-        isApproved: { provider in
-            let allowed = UserDefaults.standard.stringArray(forKey: "usageAccessProviders") ?? []
-            return allowed.contains(provider.rawValue)
+        isSlotApproved: { slot in
+            let key = slot.isPrimary ? "usageAccessProviders" : "enabledAccountSlots.v1"
+            return UserDefaults.standard.stringArray(forKey: key)?.contains(slot.rawValue) == true
         },
-        isRefused: { provider in
-            UserDefaults.standard.bool(forKey: refusalKey(provider))
+        isSlotRefused: { slot in
+            UserDefaults.standard.bool(forKey: refusalKey(slot))
         },
-        setRefused: { provider, refused in
-            let key = refusalKey(provider)
+        setSlotRefused: { slot, refused in
+            let key = refusalKey(slot)
             if refused {
                 UserDefaults.standard.set(true, forKey: key)
             } else {
@@ -685,16 +734,29 @@ nonisolated enum Keychain: Sendable {
         }
     )
 
-    static func provider(for service: String) -> ProviderID? {
+    static func provider(for service: String) -> ProviderID? { slot(for: service)?.vendor }
+
+    static func slot(for service: String) -> AccountSlotID? {
         switch service {
-        case ClaudeOAuthStore.claudeCodeService: .claude
-        case "Codex Auth": .codex
-        default: nil
+        case ClaudeOAuthStore.claudeCodeService: .primary(.claude)
+        case "Codex Auth": .primary(.codex)
+        default: isolatedClaudeServices.withLock { $0[service] }
         }
     }
 
-    private static func refusalKey(_ provider: ProviderID) -> String {
-        "keychainRefused.\(provider.rawValue)"
+    static func service(for slot: AccountSlotID) -> String? {
+        if !slot.isPrimary {
+            return isolatedClaudeServices.withLock { $0.first(where: { $0.value == slot })?.key }
+        }
+        switch slot.vendor {
+        case .claude: return ClaudeOAuthStore.claudeCodeService
+        case .codex: return "Codex Auth"
+        case .grokBuild, .antigravity: return nil
+        }
+    }
+
+    private static func refusalKey(_ slot: AccountSlotID) -> String {
+        "keychainRefused.\(slot.rawValue)"
     }
 
     static func data(
@@ -729,27 +791,17 @@ nonisolated enum Keychain: Sendable {
         return false
     }
 
-    static func clearApprovedSession(provider id: ProviderID) {
-        switch id {
-        case .claude:
-            access.sessions.discard(service: ClaudeOAuthStore.claudeCodeService)
-        case .codex:
-            access.sessions.discard(service: "Codex Auth")
-        case .grokBuild, .antigravity:
-            break
-        }
+    static func clearApprovedSession(provider id: ProviderID) { clearApprovedSession(slot: .primary(id)) }
+
+    static func clearApprovedSession(slot: AccountSlotID) {
+        if let service = service(for: slot) { access.sessions.discard(service: service) }
     }
 
-    /// Settings disappeared during a foreground grant. A background read for an enabled provider is left alone.
-    static func invalidatePendingGrant(provider id: ProviderID) {
-        switch id {
-        case .claude:
-            access.sessions.invalidatePending(service: ClaudeOAuthStore.claudeCodeService)
-        case .codex:
-            access.sessions.invalidatePending(service: "Codex Auth")
-        case .grokBuild, .antigravity:
-            break
-        }
+    /// Settings disappeared during a foreground grant. A background read for an enabled account is left alone.
+    static func invalidatePendingGrant(provider id: ProviderID) { invalidatePendingGrant(slot: .primary(id)) }
+
+    static func invalidatePendingGrant(slot: AccountSlotID) {
+        if let service = service(for: slot) { access.sessions.invalidatePending(service: service) }
     }
 
     static func set(_ data: Data, service: String, account: String) throws {

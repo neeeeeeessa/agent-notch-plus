@@ -2,11 +2,12 @@ import AppKit
 import SwiftUI
 
 /// Single settings window, created on first use and reused afterwards.
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let preferences: Preferences
     private let store: UsageStore
     private let checkForUpdates: () -> Void
     private var window: NSWindow?
+    private let loginCoordinator = AccountLoginCoordinator()
 
     init(
         preferences: Preferences,
@@ -26,14 +27,20 @@ final class SettingsWindowController {
         window.makeKeyAndOrderFront(nil)
     }
 
+    func windowWillClose(_ notification: Notification) {
+        loginCoordinator.cancelAll()
+    }
+
     private func makeWindow() -> NSWindow {
         let hosting = NSHostingController(
             rootView: SettingsView(
                 preferences: preferences,
                 store: store,
-                checkForUpdates: checkForUpdates
+                checkForUpdates: checkForUpdates,
+                loginCoordinator: loginCoordinator
             ))
         let window = NSWindow(contentViewController: hosting)
+        window.delegate = self
         window.title = "Agent Notch Plus Settings"
         window.styleMask = [.titled, .closable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true

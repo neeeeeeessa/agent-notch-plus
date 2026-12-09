@@ -39,29 +39,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
 
         let preferences = Preferences()
-        let codexAuthPath = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".codex/auth.json").path
-        preferences.usageAccessProviders = UsageAccessStartup.persistedAllowList(
-            preferences.usageAccessProviders,
-            codexAuthFileReadable: FileManager.default.isReadableFile(atPath: codexAuthPath)
-        )
+        let providers = preferences.allAccountSlots.map { LiveUsageProviders.makeProvider(for: $0) }
         #if AGENTNOTCH_DEMO
-        let store = UsageStore(providers: [
-            DemoUsageProvider(id: .claude),
-            DemoUsageProvider(id: .codex),
-            DemoUsageProvider(id: .grokBuild),
-            DemoUsageProvider(id: .antigravity),
-        ])
+        let store = UsageStore(providers: providers)
         #else
         let store = UsageStore(
-            providers: [
-                ClaudeOAuthProvider(),
-                CodexLocalProvider(),
-                GrokBuildProvider(),
-                AntigravityProvider(),
-            ],
-            enabledProviders: preferences.usageAccessProviders,
-            savedReadings: .standard
+            providers: providers,
+            savedReadings: .standard,
+            enabledSlots: preferences.enabledAccountSlots
         )
         #endif
         self.preferences = preferences
@@ -297,6 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// Fixed sample readings. Never reads credentials, local sessions, or the network.
 internal nonisolated struct DemoUsageProvider: UsageProvider {
     var id: ProviderID
+    var accountSlot: AccountSlotID? = nil
+    var slot: AccountSlotID { accountSlot ?? .primary(id) }
+
 
     func fetch() async throws -> ProviderSnapshot {
         let now = Date()

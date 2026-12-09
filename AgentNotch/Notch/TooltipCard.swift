@@ -16,13 +16,21 @@ struct TooltipCard: View {
     let tailCenter: CGFloat
     /// The reading is older because the owning tool's sign-in expired, not because a read failed.
     var awaitingOwnerTool = false
+    var isAddedAccount = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             switch status {
             case .ready(let snapshot, let stale):
-                if id == .antigravity, let account = snapshot.account { note(account) }
+                if let account = snapshot.account, !account.isEmpty {
+                    Text(verbatim: account)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.top, id == .grokBuild ? 4 : 10)
+                }
                 let grokBilling = id == .grokBuild ? snapshot.grokBilling : nil
                 if let grokBilling {
                     grokBillingSection(snapshot: snapshot, billing: grokBilling, stale: stale)
@@ -45,7 +53,11 @@ struct TooltipCard: View {
                 }
                 // The Grok card reports a failed update on its own source line.
                 if stale, grokBilling == nil {
-                    if awaitingOwnerTool && id == .antigravity {
+                    if awaitingOwnerTool && isAddedAccount {
+                        note(Text(
+                            "Last updated \(snapshot.fetchedAt, format: .relative(presentation: .named)) · sign in again in Settings to update"
+                        ))
+                    } else if awaitingOwnerTool && id == .antigravity {
                         note(Text(
                             "Can't update: last reading \(snapshot.fetchedAt, format: .relative(presentation: .named)). Updates when you next open Antigravity."
                         ))
@@ -63,9 +75,11 @@ struct TooltipCard: View {
                 note("Waiting for the first reading")
             case .needsAuth(let message):
                 note(message)
-                note(
-                    "You stay signed in to the tool that owns the account. Switch accounts in \(id.ownerTool); the notch follows."
-                )
+                if isAddedAccount {
+                    note("Open Settings to sign in again or remove this \(id.displayName) account.")
+                } else {
+                    note("You stay signed in to the tool that owns the account. Switch accounts in \(id.ownerTool); the notch follows.")
+                }
             case .failed(let message):
                 note(message)
             }
@@ -132,7 +146,7 @@ struct TooltipCard: View {
             if !billing.products.isEmpty {
                 let showsBars = billing.products.count <= 4
                 // Rows past the card's cap fold into the "more products" line so the card keeps its height limit.
-                let visible = billing.products.prefix(Self.maxGrokProductRows)
+                let visible = billing.products.prefix(Self.maxGrokProductRows - (snapshot.account == nil ? 0 : 1))
                 let folded = billing.products.dropFirst(visible.count)
                 let omittedCount = billing.omittedProducts + folded.count
                 let omittedShare = billing.omittedProductPercent + folded.reduce(0) { $0 + $1.percentOfAllowance }
@@ -188,7 +202,9 @@ struct TooltipCard: View {
             }
             Text(
                 awaitingOwnerTool
-                    ? "Last updated \(snapshot.fetchedAt, format: .relative(presentation: .numeric, unitsStyle: .abbreviated)) · updates when you next use \(id.renewingTool)"
+                    ? (isAddedAccount
+                        ? "Last updated \(snapshot.fetchedAt, format: .relative(presentation: .numeric, unitsStyle: .abbreviated)) · sign in again in Settings to update"
+                        : "Last updated \(snapshot.fetchedAt, format: .relative(presentation: .numeric, unitsStyle: .abbreviated)) · updates when you next use \(id.renewingTool)")
                     : "\(stale ? "Couldn't update · last reading" : "Live from Grok billing ·") \(snapshot.fetchedAt, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))"
             )
                 .font(.system(size: 10))

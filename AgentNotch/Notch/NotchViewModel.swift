@@ -19,14 +19,20 @@ final class NotchViewModel {
             peekBlinkAt = Date().timeIntervalSinceReferenceDate + 0.21
         }
     }
-    private(set) var hoveredProvider: ProviderID? {
-        didSet { Self.log.debug("hovered=\(self.hoveredProvider?.rawValue ?? "none")") }
+    private(set) var hoveredSlot: AccountSlotID? {
+        didSet { Self.log.debug("hovered=\(self.hoveredSlot?.vendor.rawValue ?? "none")") }
     }
+    var hoveredProvider: ProviderID? { hoveredSlot?.vendor }
     private(set) var isOrbHovered = false {
         didSet { Self.log.debug("orbHovered=\(self.isOrbHovered)") }
     }
     /// Cumulative spin turns per provider; each click adds a full turn.
-    private(set) var spinTurns: [ProviderID: Int] = [:]
+    private(set) var spinTurnsBySlot: [AccountSlotID: Int] = [:]
+    var spinTurns: [ProviderID: Int] {
+        Dictionary(uniqueKeysWithValues: spinTurnsBySlot.compactMap { slot, turns in
+            slot.isPrimary ? (slot.vendor, turns) : nil
+        })
+    }
     /// Reported by the tooltip view once laid out, so hit testing knows its real height.
     var tooltipHeight: CGFloat = 0
 
@@ -50,19 +56,22 @@ final class NotchViewModel {
     /// True while a limit notification owns expand/hover, so the pointer cannot collapse it.
     private(set) var isNotifying = false
     /// Temporary readings used while a preview or live notification is on screen.
-    private var previewStatuses: [ProviderID: ProviderStatus] = [:]
+    private var previewStatuses: [AccountSlotID: ProviderStatus] = [:]
 
     /// The loudest mood any visible provider justifies. Peek reacts to nothing else.
     var mood: PeekMood {
-        providers.map { PeekMood(status: status(for: $0)) }.max() ?? .idle
+        slots.map { PeekMood(status: status(for: $0)) }.max() ?? .idle
     }
 
-    func status(for id: ProviderID) -> ProviderStatus {
-        previewStatuses[id] ?? store.status(for: id)
+    func status(for id: ProviderID) -> ProviderStatus { status(for: .primary(id)) }
+    func isAwaitingOwnerTool(_ id: ProviderID) -> Bool { isAwaitingOwnerTool(.primary(id)) }
+
+    func status(for slot: AccountSlotID) -> ProviderStatus {
+        previewStatuses[slot] ?? store.status(for: slot)
     }
 
-    func isAwaitingOwnerTool(_ id: ProviderID) -> Bool {
-        previewStatuses[id] == nil && store.awaitingOwnerTool.contains(id)
+    func isAwaitingOwnerTool(_ slot: AccountSlotID) -> Bool {
+        previewStatuses[slot] == nil && store.isAwaitingOwnerTool(slot)
     }
 
     /// Mood at the last change seen, so the next change can pick its cue.
@@ -75,7 +84,7 @@ final class NotchViewModel {
     private var demoWork: Task<Void, Never>?
     private var notificationWork: Task<Void, Never>?
     private var notificationQueue: [LimitEvent] = []
-    private var notificationRestore: (expanded: Bool, hover: ProviderID?, orb: Bool)?
+    private var notificationRestore: (expanded: Bool, hover: AccountSlotID?, orb: Bool)?
 
     private static let notificationHold: Duration = .milliseconds(3400)
     private static let notificationExpandDelay: Duration = .milliseconds(300)
@@ -178,20 +187,27 @@ final class NotchViewModel {
         playMoodClip(clip)
     }
 
-    var providers: [ProviderID] { preferences.visibleProviders }
+    var slots: [AccountSlotID] { preferences.visibleAccountSlots }
+    var providers: [ProviderID] { slots.map(\.vendor) }
     var edge: NotchEdge { preferences.notchEdge }
 
     var layout: NotchLayout {
-        NotchLayout(edge: edge, cells: providers.count, isExpanded: isExpanded, tooltipHeight: tooltipHeight)
+        NotchLayout(edge: edge, cells: slots.count, isExpanded: isExpanded, tooltipHeight: tooltipHeight)
     }
 
     /// Size depends only on edge and cell count, so the panel is not resized while expanding.
     var panelSize: CGSize {
-        NotchLayout(edge: edge, cells: providers.count, isExpanded: true, tooltipHeight: 0).panelSize
+        NotchLayout(edge: edge, cells: slots.count, isExpanded: true, tooltipHeight: 0).panelSize
     }
 
     var hoveredIndex: Int? {
-        hoveredProvider.flatMap { providers.firstIndex(of: $0) }
+        hoveredSlot.flatMap { slots.firstIndex(of: $0) }
+    }
+
+    func vendorBadgeIndex(for slot: AccountSlotID) -> Int? {
+        let matching = slots.filter { $0.vendor == slot.vendor }
+        guard matching.count > 1, let index = matching.firstIndex(of: slot) else { return nil }
+        return index + 1
     }
 
     // MARK: Interaction
@@ -204,8 +220,8 @@ final class NotchViewModel {
 
         let inShape = point.map { layout.shapeRect.insetBy(dx: -4, dy: -4).contains($0) } ?? false
         let inTooltip = point.flatMap { p in hoveredIndex.map { layout.tooltipHotRect(for: $0).contains(p) } } ?? false
-        let inOrb = point.map { isExpanded && !providers.isEmpty && layout.orbHotRect(orbShown: isOrbHovered).contains($0) } ?? false
-        let inHead = point.map { isExpanded && !providers.isEmpty && layout.headRect.contains($0) } ?? false
+        let inOrb = point.map { isExpanded && !slots.isEmpty && layout.orbHotRect(orbShown: isOrbHovered).contains($0) } ?? false
+        let inHead = point.map { isExpanded && !slots.isEmpty && layout.headRect.contains($0) } ?? false
         let interacting = visibility != .hidden && (inShape || inTooltip || inOrb || inHead)
         if isPeekInteracting != interacting { isPeekInteracting = interacting }
 
@@ -222,7 +238,7 @@ final class NotchViewModel {
                     try? await Task.sleep(for: Self.foldGrace)
                     guard !Task.isCancelled, let self else { return }
                     self.isExpanded = false
-                    self.hoveredProvider = nil
+                    self.hoveredSlot = nil
                     self.isOrbHovered = false
                     self.foldWork = nil
                 }
@@ -234,20 +250,20 @@ final class NotchViewModel {
         if inOrb != isOrbHovered { isOrbHovered = inOrb }
 
         let cellHit = point.flatMap { p in
-            providers.indices.first { layout.cellRect($0).contains(p) }.map { providers[$0] }
+            slots.indices.first { layout.cellRect($0).contains(p) }.map { slots[$0] }
         }
         if let cellHit {
             unhoverWork?.cancel()
             unhoverWork = nil
-            if hoveredProvider != cellHit { hoveredProvider = cellHit }
+            if hoveredSlot != cellHit { hoveredSlot = cellHit }
         } else if inTooltip {
             unhoverWork?.cancel()
             unhoverWork = nil
-        } else if hoveredProvider != nil, unhoverWork == nil {
+        } else if hoveredSlot != nil, unhoverWork == nil {
             unhoverWork = Task { [weak self] in
                 try? await Task.sleep(for: Self.hoverGrace)
                 guard !Task.isCancelled, let self else { return }
-                self.hoveredProvider = nil
+                self.hoveredSlot = nil
                 self.unhoverWork = nil
             }
         }
@@ -261,16 +277,18 @@ final class NotchViewModel {
         case .alwaysShow: isExpanded = true
         case .onHover, .hidden:
             isExpanded = false
-            hoveredProvider = nil
+            hoveredSlot = nil
             isOrbHovered = false
         }
     }
 
-    func cellClicked(_ id: ProviderID) {
-        guard providers.contains(id) else { return }
-        spinTurns[id, default: 0] += 1
+    func cellClicked(_ id: ProviderID) { cellClicked(.primary(id)) }
+
+    func cellClicked(_ slot: AccountSlotID) {
+        guard slots.contains(slot) else { return }
+        spinTurnsBySlot[slot, default: 0] += 1
         refreshRollStart = Date().timeIntervalSinceReferenceDate
-        store.refresh(id, manual: true)
+        store.refresh(slot, manual: true)
     }
 
     func orbClicked() {
@@ -294,24 +312,24 @@ final class NotchViewModel {
                 self.demoWork = nil
             }
             self.isExpanded = false
-            self.hoveredProvider = nil
+            self.hoveredSlot = nil
             self.isOrbHovered = false
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled else { return }
             self.isExpanded = true
             try? await Task.sleep(for: .milliseconds(1100))
             guard !Task.isCancelled else { return }
-            if let first = self.providers.first {
-                self.hoveredProvider = first
+            if let first = self.slots.first {
+                self.hoveredSlot = first
             }
             try? await Task.sleep(for: .milliseconds(1700))
             guard !Task.isCancelled else { return }
-            if self.providers.count > 1 {
-                self.hoveredProvider = self.providers[1]
+            if self.slots.count > 1 {
+                self.hoveredSlot = self.slots[1]
             }
             try? await Task.sleep(for: .milliseconds(1700))
             guard !Task.isCancelled else { return }
-            self.hoveredProvider = nil
+            self.hoveredSlot = nil
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             self.isOrbHovered = true
@@ -336,14 +354,14 @@ final class NotchViewModel {
         unhoverWork = nil
         isDemoPlaying = true
         isExpanded = true
-        hoveredProvider = nil
+        hoveredSlot = nil
         isOrbHovered = orb
     }
 
     func unfreezeCapture() {
         isDemoPlaying = false
         isOrbHovered = false
-        hoveredProvider = nil
+        hoveredSlot = nil
         visibilityChanged()
     }
 
@@ -351,11 +369,11 @@ final class NotchViewModel {
 
     /// Hold Option on the status item menu to fire these, or post `previewLimit`.
     func previewLimitNotification(_ kind: LimitEvent.Kind) {
-        guard preferences.notchVisibility != .hidden, let id = providers.first else { return }
+        guard preferences.notchVisibility != .hidden, let id = slots.first else { return }
         cancelNotification(restore: false)
         installPreview(kind, for: id)
         handleLimitEvents(
-            [LimitEvent(provider: id, windowID: "debug", kind: kind)], replaceQueue: true)
+            [LimitEvent(slot: id, windowID: "debug", kind: kind)], replaceQueue: true)
     }
 
     func handleLimitEvents(_ events: [LimitEvent]) {
@@ -364,14 +382,14 @@ final class NotchViewModel {
 
     private func handleLimitEvents(_ events: [LimitEvent], replaceQueue: Bool) {
         guard preferences.notchVisibility != .hidden else { return }
-        let incoming = events.filter { providers.contains($0.provider) }
+        let incoming = events.filter { slots.contains($0.slot) }
         guard !incoming.isEmpty else { return }
         if replaceQueue {
             notificationQueue = incoming
         } else {
             for event in incoming
             where !notificationQueue.contains(where: {
-                $0.provider == event.provider && $0.kind == event.kind
+                $0.slot == event.slot && $0.kind == event.kind
             }) {
                 notificationQueue.append(event)
             }
@@ -387,8 +405,12 @@ final class NotchViewModel {
             return
         }
         notificationQueue.removeFirst()
+        guard slots.contains(event.slot) else {
+            playNextNotification()
+            return
+        }
         if !isNotifying {
-            notificationRestore = (isExpanded, hoveredProvider, isOrbHovered)
+            notificationRestore = (isExpanded, hoveredSlot, isOrbHovered)
         }
         isNotifying = true
         clearBeat()
@@ -403,7 +425,7 @@ final class NotchViewModel {
 
         let wasCollapsed = !isExpanded
         isExpanded = true
-        hoveredProvider = event.provider
+        hoveredSlot = event.slot
         isOrbHovered = false
         // A reset plays the authored clip, and the notch stays open until it ends. Exhausted keeps
         // the computed cue; so does a reset if the clip is missing from the bundle.
@@ -450,7 +472,7 @@ final class NotchViewModel {
         previewStatuses.removeAll()
         if let restore = notificationRestore {
             isExpanded = restore.expanded
-            hoveredProvider = restore.hover
+            hoveredSlot = restore.hover
             isOrbHovered = restore.orb
         }
         notificationRestore = nil
@@ -476,7 +498,7 @@ final class NotchViewModel {
     }
 
     /// Builds a fake reading from the last live snapshot so previews show 100% or a fresh window.
-    private func installPreview(_ kind: LimitEvent.Kind, for id: ProviderID) {
+    private func installPreview(_ kind: LimitEvent.Kind, for id: AccountSlotID) {
         let live = store.status(for: id).snapshot
         let windows: [LimitWindow]
         if let live, !live.windows.isEmpty {
@@ -504,7 +526,7 @@ final class NotchViewModel {
         }
         previewStatuses[id] = .ready(
             ProviderSnapshot(
-                id: id, account: live?.account, plan: live?.plan, windows: windows, sessions: sessions,
+                id: id.vendor, account: live?.account, plan: live?.plan, windows: windows, sessions: sessions,
                 fetchedAt: Date()),
             stale: false)
     }

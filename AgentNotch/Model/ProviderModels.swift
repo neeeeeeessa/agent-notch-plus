@@ -82,6 +82,63 @@ nonisolated enum ProviderID: String, Codable, CaseIterable, Sendable, Identifiab
     }
 }
 
+/// A built-in account or an isolated account for the same vendor.
+nonisolated struct AccountSlotID: Hashable, Codable, Sendable, Identifiable, CustomStringConvertible {
+    let vendor: ProviderID
+    let instanceID: String?
+
+    private init(vendor: ProviderID, instanceID: String?) {
+        self.vendor = vendor
+        self.instanceID = instanceID
+    }
+
+    static func primary(_ vendor: ProviderID) -> Self {
+        Self(vendor: vendor, instanceID: nil)
+    }
+
+    static func isValidInstanceID(_ raw: String) -> Bool {
+        raw.utf8.count == 36 && raw.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) || (97...102).contains($0) }
+            && UUID(uuidString: raw)?.uuidString.lowercased() == raw
+    }
+
+    init?(rawValue: String) {
+        if let vendor = ProviderID(rawValue: rawValue) {
+            self = .primary(vendor)
+            return
+        }
+        let parts = rawValue.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let vendor = ProviderID(rawValue: String(parts[0])),
+            Self.isValidInstanceID(String(parts[1]))
+        else { return nil }
+        self.init(vendor: vendor, instanceID: String(parts[1]))
+    }
+
+    var isPrimary: Bool { instanceID == nil }
+    var rawValue: String { instanceID.map { "\(vendor.rawValue):\($0)" } ?? vendor.rawValue }
+    var id: String { rawValue }
+    var description: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        guard let slot = Self(rawValue: try container.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid account slot")
+        }
+        self = slot
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Persisted metadata for an isolated account.
+nonisolated struct ConnectedAccount: Codable, Sendable, Equatable, Identifiable {
+    var slot: AccountSlotID
+    var createdAt: Date
+    var id: AccountSlotID { slot }
+}
+
 /// One metered limit window, e.g. Claude's five hour session or the Grok weekly allowance.
 nonisolated struct LimitWindow: Codable, Sendable, Identifiable, Equatable {
     var id: String
@@ -408,11 +465,16 @@ nonisolated enum AccountBindingCheck: Sendable, Equatable {
 /// A usage source. Each one reads a credential that is already on this Mac.
 nonisolated protocol UsageProvider: Sendable {
     var id: ProviderID { get }
+    var slot: AccountSlotID { get }
     func fetch() async throws -> ProviderSnapshot
     /// Local, no-network identity of the account the next fetch would use. nil means the provider does not bind accounts.
     func currentAccountBinding() -> AccountBindingCheck
+    /// Clears any local polling backoff triggered after an interactive sign-in or click.
+    func resetManualBackoff()
 }
 
 extension UsageProvider {
+    nonisolated var slot: AccountSlotID { .primary(id) }
     nonisolated func currentAccountBinding() -> AccountBindingCheck { .notApplicable }
+    nonisolated func resetManualBackoff() {}
 }

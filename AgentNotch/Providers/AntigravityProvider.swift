@@ -1,5 +1,6 @@
 import AppKit
 import CoreFoundation
+import Darwin
 import Foundation
 import OSLog
 import Security
@@ -7,6 +8,9 @@ import Synchronization
 
 nonisolated struct AntigravityProvider: UsageProvider {
     let id = ProviderID.antigravity
+    var slot: AccountSlotID = .primary(.antigravity)
+    var isolatedDirectory: URL? = nil
+    var isolatedFetch: (@Sendable (URL) async throws -> ProviderSnapshot)? = nil
 
     var discovery = AntigravityDiscovery()
     var transport: @Sendable (AntigravityEndpoint, AntigravityEndpoint.Method) async throws -> Data = {
@@ -29,9 +33,17 @@ nonisolated struct AntigravityProvider: UsageProvider {
         discoveryCache.lastMiss.withLock { $0 = nil }
     }
 
+    func resetManualBackoff() {
+        resetDiscoveryBackoff()
+    }
+
     @concurrent
     func fetch() async throws -> ProviderSnapshot {
         try Task.checkCancellation()
+        if let directory = isolatedDirectory {
+            if let isolatedFetch { return try await isolatedFetch(directory) }
+            return try await fetchIsolated(directory: directory)
+        }
         let hubs = discovery.hubs()
         if !hubs.isEmpty { resetDiscoveryBackoff() }
         var attempted = Set<AntigravityEndpoint>()
@@ -90,6 +102,111 @@ nonisolated struct AntigravityProvider: UsageProvider {
         }
         try Task.checkCancellation()
         throw authenticationFailure ?? failure ?? UsageProviderError.needsAuth("Open Antigravity to update your usage")
+    }
+
+    private func fetchIsolated(directory: URL) async throws -> ProviderSnapshot {
+        #if AGENTNOTCH_DEMO
+        throw UsageProviderError.unavailable("Demo mode does not access accounts")
+        #else
+        let config = directory.appendingPathComponent("config", isDirectory: true)
+        try AccountPaths.privateDirectory(config, create: false)
+        let existing = discovery.isolatedEndpoints(config: config)
+        if let snapshot = try await firstIsolatedReading(existing) { return snapshot }
+
+        let exe = try VendorAccountLoginRunner.antigravityExecutable()
+        defer { Self.pruneEphemeralArtifacts(in: directory) }
+        return try await AccountCLI.withProcess(
+            exe, VendorAccountLoginRunner.antigravityArguments(config), in: directory,
+            env: VendorAccountLoginRunner.antigravityEnvironment(directory), timeout: .seconds(25), interactive: true
+        ) { child in
+            try await child.initialize()
+            let listReply = try await child.request(id: 2, method: "session/list", params: [:])
+            if let error = listReply["error"] as? [String: Any],
+               error["code"] as? Int == -32000 || AntigravityQuota.isAuthError(error)
+            {
+                throw UsageProviderError.authenticationRejected("Sign in to Antigravity in Settings to update your usage")
+            }
+            if listReply["result"] != nil,
+               AntigravityDiscovery.verifyGoogleSignedCLI(pid: child.pid, expectedExecutable: exe)
+            {
+                let ports = discovery.isolatedPorts(child.pid)
+                if !ports.isEmpty, let snapshot = try await firstIsolatedReading(ports) {
+                    return snapshot
+                }
+            }
+
+            let reply = try await child.request(id: 3, method: "session/new", params: ["cwd": directory.path, "mcpServers": []])
+            if let error = reply["error"] as? [String: Any] {
+                if error["code"] as? Int == -32000 || AntigravityQuota.isAuthError(error) {
+                    throw UsageProviderError.authenticationRejected("Sign in to Antigravity in Settings to update your usage")
+                }
+                throw UsageProviderError.badResponse("Antigravity could not start a local session.")
+            }
+            guard reply["result"] != nil, AntigravityDiscovery.verifyGoogleSignedCLI(pid: child.pid, expectedExecutable: exe) else {
+                throw UsageProviderError.badResponse("Could not verify the isolated Antigravity session.")
+            }
+            let endpoints = try await isolatedPortsWithRetry(child.pid)
+            guard let snapshot = try await firstIsolatedReading(endpoints) else {
+                throw UsageProviderError.unavailable("Antigravity usage is unavailable.")
+            }
+            return snapshot
+        }
+        #endif
+    }
+
+    private func isolatedPortsWithRetry(_ pid: Int32) async throws -> [AntigravityEndpoint] {
+        for attempt in 0..<5 {
+            try Task.checkCancellation()
+            let endpoints = discovery.isolatedPorts(pid)
+            if !endpoints.isEmpty { return endpoints }
+            if attempt < 4 {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        return []
+    }
+
+    static func pruneEphemeralArtifacts(in directory: URL) {
+        let base = directory.standardizedFileURL
+        let config = base.appendingPathComponent("config", isDirectory: true)
+        let acp = config.appendingPathComponent("antigravity-acp", isDirectory: true)
+        guard isOwnedDirectory(config), isOwnedDirectory(acp) else { return }
+        let manager = FileManager.default
+        for folder in ["conversations", "brain", "implicit", "log"] {
+            let subdir = acp.appendingPathComponent(folder, isDirectory: true)
+            guard isOwnedDirectory(subdir),
+                  let entries = try? manager.contentsOfDirectory(at: subdir, includingPropertiesForKeys: nil, options: [])
+            else { continue }
+            for entry in entries {
+                var info = stat()
+                guard lstat(entry.path, &info) == 0,
+                      info.st_mode & S_IFMT != S_IFLNK,
+                      info.st_uid == getuid()
+                else { continue }
+                try? manager.removeItem(at: entry)
+            }
+        }
+    }
+
+    private static func isOwnedDirectory(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR && info.st_uid == getuid()
+    }
+
+    private func firstIsolatedReading(_ endpoints: [AntigravityEndpoint]) async throws -> ProviderSnapshot? {
+        var authenticationFailure: UsageProviderError?
+        for endpoint in endpoints {
+            try Task.checkCancellation()
+            do {
+                return try await read(endpoint)
+            } catch UsageProviderError.authenticationRejected {
+                authenticationFailure = .authenticationRejected("Sign in to Antigravity in Settings to update your usage")
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
+        if let authenticationFailure { throw authenticationFailure }
+        return nil
     }
 
     private func read(_ endpoint: AntigravityEndpoint) async throws -> ProviderSnapshot {
@@ -305,16 +422,54 @@ nonisolated struct AntigravityDiscovery {
     private static let appRoot = URL(fileURLWithPath: "/Applications/Antigravity.app/Contents", isDirectory: true)
     private static let googleCLIRequirement =
         #"identifier "cli" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "EQHXZ8M8AV""#
-    static let defaultSignedExecutables: [URL] = {
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        return [
-            home.appendingPathComponent(".gemini/bin/agy"),
-            home.appendingPathComponent(".local/bin/agy"),
-        ]
-    }()
+    static var defaultSignedExecutables: [URL] {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["AGENTNOTCH_HEADLESS_TEST_HOST"] == "1" { return [] }
+        #endif
+        return discoverSignedExecutables()
+    }
+
+    static func discoverSignedExecutables(
+        home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    ) -> [URL] {
+        let manager = FileManager.default
+        let installs = home.appendingPathComponent(".t3/tools/antigravity-acp", isDirectory: true)
+        func directories(_ root: URL) -> [URL] {
+            (try? manager.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ))?.filter {
+                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            } ?? []
+        }
+        let t3 = directories(installs).flatMap { directories($0.appendingPathComponent("versions")) }
+            .sorted { left, right in
+                let leftDate = (try? left.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rightDate = (try? right.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if leftDate != rightDate { return leftDate > rightDate }
+                return left.lastPathComponent > right.lastPathComponent
+            }
+            .map { $0.appendingPathComponent("antigravity") }
+        let candidates = [
+            home.appendingPathComponent(".gemini/bin/agy"), home.appendingPathComponent(".local/bin/agy"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/agy"), URL(fileURLWithPath: "/usr/local/bin/agy"),
+        ] + t3
+        var seen = Set<URL>()
+        return candidates.map(\.standardizedFileURL).filter {
+            let resolved = $0.resolvingSymlinksInPath()
+            return (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                && manager.isExecutableFile(atPath: resolved.path) && seen.insert($0).inserted
+        }
+    }
 
     var executableRoot = Self.appRoot
-    var signedExecutables = Self.defaultSignedExecutables
+    private var signedExecutableOverride: [URL]?
+    var signedExecutables: [URL] {
+        get { signedExecutableOverride ?? Self.defaultSignedExecutables }
+        set { signedExecutableOverride = newValue }
+    }
+    var isolatedBaseDirectory = AccountPaths().baseDirectory
     var isExecutable: @Sendable (URL) -> Bool = { url in
         (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
             && FileManager.default.isExecutableFile(atPath: url.path)
@@ -325,6 +480,11 @@ nonisolated struct AntigravityDiscovery {
     var clock: @Sendable () -> ContinuousClock.Instant = { .now }
 
     func hubs() -> [HubEndpoints] {
+        if signedExecutableOverride == nil {
+            var resolved = self
+            resolved.signedExecutables = Self.defaultSignedExecutables
+            return resolved.hubs()
+        }
         let deadline = clock() + .seconds(3)
         var rejected = Set<Int32>()
         var portsByProcess: [Int32: Set<Int>] = [:]
@@ -338,7 +498,8 @@ nonisolated struct AntigravityDiscovery {
                 guard alive(hub.pid),
                       let listing = run("/bin/ps", ["-ww", "-p", String(hub.pid), "-o", "pid=,comm="]),
                       let executable = processPaths(listing).first(where: { $0.pid == hub.pid })?.path,
-                      let _ = languageServerArguments(hub.pid, executable: executable) else {
+                      let arguments = languageServerArguments(hub.pid, executable: executable),
+                      !isIsolated(arguments) else {
                     rejected.insert(hub.pid)
                     continue
                 }
@@ -360,6 +521,11 @@ nonisolated struct AntigravityDiscovery {
 
     /// nil means the scan hit its deadline or was cancelled, so it cannot count as a miss.
     func processEndpoints() -> [AntigravityEndpoint]? {
+        if signedExecutableOverride == nil {
+            var resolved = self
+            resolved.signedExecutables = Self.defaultSignedExecutables
+            return resolved.processEndpoints()
+        }
         guard !Task.isCancelled else { return nil }
         let deadline = clock() + .seconds(3)
         var seen = Set<Int32>()
@@ -368,7 +534,8 @@ nonisolated struct AntigravityDiscovery {
         for (pid, executable) in processPaths(listing) {
             guard !Task.isCancelled, clock() < deadline else { return result.isEmpty ? nil : result }
             guard seen.insert(pid).inserted, alive(pid),
-                  let arguments = languageServerArguments(pid, executable: executable) else { continue }
+                  let arguments = languageServerArguments(pid, executable: executable),
+                  !isIsolated(arguments) else { continue }
             guard !Task.isCancelled, clock() < deadline else { return result.isEmpty ? nil : result }
             if let process = Self.parseArguments(arguments) {
                 result += listeningPorts(pid).sorted().map { port in
@@ -384,6 +551,43 @@ nonisolated struct AntigravityDiscovery {
         }
         if result.isEmpty, Task.isCancelled || clock() >= deadline { return nil }
         return result
+    }
+
+    func isolatedEndpoints(config: URL) -> [AntigravityEndpoint] {
+        var discovery = self
+        discovery.signedExecutables = signedExecutables
+        guard let listing = discovery.run("/bin/ps", ["-x", "-ww", "-o", "pid=,comm="]) else { return [] }
+        let deadline = clock() + .seconds(3)
+        var endpoints: [AntigravityEndpoint] = []
+        for (pid, executable) in discovery.processPaths(listing) {
+            guard !Task.isCancelled, clock() < deadline else { break }
+            guard discovery.isSignedCLI(executable), alive(pid),
+                let arguments = discovery.languageServerArguments(pid, executable: executable),
+                Self.geminiDirectory(in: arguments)?.path == config.standardizedFileURL.path else { continue }
+            endpoints += isolatedPorts(pid)
+        }
+        return endpoints
+    }
+
+    func isolatedPorts(_ pid: Int32) -> [AntigravityEndpoint] {
+        listeningPorts(pid, loopbackOnly: true).sorted().map {
+            AntigravityEndpoint(port: $0, token: "", plainHTTP: true)
+        }
+    }
+
+    private func isIsolated(_ arguments: Substring) -> Bool {
+        guard let directory = Self.geminiDirectory(in: arguments) else { return false }
+        return directory.path.hasPrefix(isolatedBaseDirectory.standardizedFileURL.path + "/")
+    }
+
+    static func geminiDirectory(in arguments: Substring) -> URL? {
+        // ps flattens argv; consume the path through the next option so home paths with spaces work.
+        guard let flag = arguments.range(of: #"(?:^|\s)--gemini[-_]dir(?:=|\s+)"#, options: .regularExpression) else { return nil }
+        let remaining = arguments[flag.upperBound...]
+        let end = remaining.range(of: #"\s+--[A-Za-z]"#, options: .regularExpression)?.lowerBound ?? remaining.endIndex
+        let path = remaining[..<end].trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+        guard path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
     }
 
     private func processPaths(_ output: String) -> [(pid: Int32, path: String)] {
@@ -465,6 +669,20 @@ nonisolated struct AntigravityDiscovery {
               matchesRunningExecutable(codeURL, expected: expectedExecutable)
         else { return false }
 
+        return hasHardenedSignature(staticCode)
+    }
+
+    static func verifyGoogleSignedBinary(at url: URL) -> Bool {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        let flags = SecCSFlags(rawValue: kSecCSStrictValidate)
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+            SecRequirementCreateWithString(googleCLIRequirement as CFString, [], &requirement) == errSecSuccess,
+            let requirement, SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else { return false }
+        return hasHardenedSignature(code)
+    }
+
+    private static func hasHardenedSignature(_ staticCode: SecStaticCode) -> Bool {
         var infoCF: CFDictionary?
         guard SecCodeCopySigningInformation(
             staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF
@@ -496,14 +714,14 @@ nonisolated struct AntigravityDiscovery {
         return arguments
     }
 
-    private func listeningPorts(_ pid: Int32) -> Set<Int> {
-        Self.parseListeningPorts(run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-i4TCP", "-sTCP:LISTEN", "-Fn"]) ?? "")
+    private func listeningPorts(_ pid: Int32, loopbackOnly: Bool = false) -> Set<Int> {
+        Self.parseListeningPorts(run("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-i4TCP", "-sTCP:LISTEN", "-Fn"]) ?? "", loopbackOnly: loopbackOnly)
     }
 
-    static func parseListeningPorts(_ output: String) -> Set<Int> {
+    static func parseListeningPorts(_ output: String, loopbackOnly: Bool = false) -> Set<Int> {
         Set(output.split(whereSeparator: \.isNewline).compactMap { line in
             let fields = line.split(separator: ":", omittingEmptySubsequences: false)
-            guard fields.count == 2, fields[0] == "n127.0.0.1" || fields[0] == "n*",
+            guard fields.count == 2, fields[0] == "n127.0.0.1" || (!loopbackOnly && fields[0] == "n*"),
                   fields[1].utf8.allSatisfy({ (48...57).contains($0) }),
                   let port = Int(fields[1]), (1...65535).contains(port) else { return nil }
             return port

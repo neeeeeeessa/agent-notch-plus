@@ -91,6 +91,8 @@ final class Preferences {
         #endif
         /// Providers the user explicitly allowed to read an existing sign-in. Never derived from visibility.
         static let usageAccessProviders = "usageAccessProviders"
+        static let connectedAccounts = "connectedAccounts.v1"
+        static let enabledAccountSlots = "enabledAccountSlots.v1"
         static let hasLaunchedBefore = "hasLaunchedBefore"
         /// Set once the open-at-login question has been shown, whatever the answer.
         static let askedOpenAtLogin = "askedOpenAtLogin"
@@ -119,10 +121,37 @@ final class Preferences {
 
     #endif
 
-    /// Live usage permission. Empty means no provider may read a sign-in. Also controls notch visibility in live builds.
-    var usageAccessProviders: Set<ProviderID> {
+    private(set) var connectedAccounts: [ConnectedAccount] {
         didSet {
+            if let data = try? JSONEncoder().encode(connectedAccounts) {
+                defaults.set(data, forKey: Key.connectedAccounts)
+            }
+        }
+    }
+
+    private var allowedSlots: Set<AccountSlotID>
+
+    var enabledAccountSlots: Set<AccountSlotID> {
+        get { allowedSlots }
+        set {
+            let connected = Set(connectedAccounts.map(\.slot))
+            allowedSlots = newValue.filter { $0.isPrimary || connected.contains($0) }
+            defaults.set(allowedSlots.map(\.rawValue).sorted(), forKey: Key.enabledAccountSlots)
             defaults.set(usageAccessProviders.map(\.rawValue).sorted(), forKey: Key.usageAccessProviders)
+        }
+    }
+
+    /// The legacy allow-list remains the source of truth for built-in accounts on startup.
+    var usageAccessProviders: Set<ProviderID> {
+        get { Set(allowedSlots.filter(\.isPrimary).map(\.vendor)) }
+        set { enabledAccountSlots = allowedSlots.filter { !$0.isPrimary }.union(newValue.map(AccountSlotID.primary)) }
+    }
+
+    private struct StoredAccount: Decodable {
+        let account: ConnectedAccount?
+
+        init(from decoder: Decoder) {
+            account = try? ConnectedAccount(from: decoder)
         }
     }
 
@@ -168,7 +197,16 @@ final class Preferences {
         hiddenProviders = Set(hidden.compactMap(ProviderID.init))
         #endif
         let allowed = defaults.stringArray(forKey: Key.usageAccessProviders) ?? []
-        usageAccessProviders = Set(allowed.compactMap(ProviderID.init))
+        let primary = allowed.compactMap(ProviderID.init).map(AccountSlotID.primary)
+        let stored = defaults.data(forKey: Key.connectedAccounts)
+            .flatMap { try? JSONDecoder().decode([StoredAccount].self, from: $0) } ?? []
+        var connected: Set<AccountSlotID> = []
+        connectedAccounts = stored.compactMap(\.account).filter {
+            !$0.slot.isPrimary && connected.insert($0.slot).inserted
+        }
+        let added = (defaults.stringArray(forKey: Key.enabledAccountSlots) ?? [])
+            .compactMap(AccountSlotID.init(rawValue:)).filter { connected.contains($0) }
+        allowedSlots = Set(primary + added)
         opensAtLogin = loginItemEnabled
         isFirstLaunch = !defaults.bool(forKey: Key.hasLaunchedBefore)
         defaults.set(true, forKey: Key.hasLaunchedBefore)
@@ -180,6 +218,61 @@ final class Preferences {
         #else
         ProviderID.allCases.filter { usageAccessProviders.contains($0) }
         #endif
+    }
+
+    func connectedAccounts(for vendor: ProviderID) -> [ConnectedAccount] {
+        connectedAccounts.filter { $0.slot.vendor == vendor }
+    }
+
+    func allAccountSlots(for vendor: ProviderID) -> [AccountSlotID] {
+        [.primary(vendor)] + connectedAccounts(for: vendor).map(\.slot)
+    }
+
+    var allAccountSlots: [AccountSlotID] {
+        ProviderID.allCases.flatMap { allAccountSlots(for: $0) }
+    }
+
+    var visibleAccountSlots: [AccountSlotID] {
+        #if AGENTNOTCH_DEMO
+        visibleProviders.map(AccountSlotID.primary) + connectedAccounts.map(\.slot).filter { allowedSlots.contains($0) }
+        #else
+        allAccountSlots.filter { allowedSlots.contains($0) }
+        #endif
+    }
+
+    func setAccountAccess(_ slot: AccountSlotID, allowed: Bool) {
+        if allowed {
+            enabledAccountSlots.insert(slot)
+        } else {
+            enabledAccountSlots.remove(slot)
+        }
+    }
+
+    @discardableResult
+    func addConnectedAccount(
+        vendor: ProviderID, instanceID: String = UUID().uuidString.lowercased(),
+        now: Date = Date(), enabled: Bool = true
+    ) -> ConnectedAccount? {
+        guard let slot = AccountSlotID(rawValue: "\(vendor.rawValue):\(instanceID)"),
+            !connectedAccounts.contains(where: { $0.slot == slot })
+        else { return nil }
+        let account = ConnectedAccount(slot: slot, createdAt: now)
+        connectedAccounts.append(account)
+        if enabled { setAccountAccess(slot, allowed: true) }
+        return account
+    }
+
+    func removeConnectedAccount(_ slot: AccountSlotID) {
+        guard !slot.isPrimary else { return }
+        connectedAccounts.removeAll { $0.slot == slot }
+        setAccountAccess(slot, allowed: false)
+    }
+
+    func displayTitle(for slot: AccountSlotID, liveAccount: String? = nil) -> String {
+        if slot.isPrimary { return slot.vendor.displayName }
+        if let live = liveAccount?.trimmingCharacters(in: .whitespacesAndNewlines), !live.isEmpty { return live }
+        let ordinal = 2 + (connectedAccounts(for: slot.vendor).firstIndex { $0.slot == slot } ?? 0)
+        return "\(slot.vendor.displayName) \(ordinal)"
     }
 
     #if AGENTNOTCH_DEMO
@@ -195,10 +288,6 @@ final class Preferences {
 
     /// Grants or revokes live usage access and its notch circle.
     func setUsageAccess(_ id: ProviderID, allowed: Bool) {
-        if allowed {
-            usageAccessProviders.insert(id)
-        } else {
-            usageAccessProviders.remove(id)
-        }
+        setAccountAccess(.primary(id), allowed: allowed)
     }
 }

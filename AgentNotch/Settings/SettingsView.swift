@@ -4,7 +4,15 @@ import SwiftUI
 /// Foreground grant. File check and the single Keychain read run off the main actor.
 nonisolated enum UsageAccessGrant {
     nonisolated static func perform(_ id: ProviderID) throws {
-        switch id {
+        try perform(.primary(id))
+    }
+
+    nonisolated static func perform(_ slot: AccountSlotID) throws {
+        if !slot.isPrimary {
+            if let service = Keychain.service(for: slot) { try Keychain.requestReadAccess(service: service) }
+            return
+        }
+        switch slot.vendor {
         case .claude:
             try Keychain.requestReadAccess(service: ClaudeOAuthStore.claudeCodeService)
         case .codex:
@@ -21,24 +29,29 @@ nonisolated enum UsageAccessGrant {
 @MainActor
 @Observable
 final class UsageAccessGrantCoordinator {
-    private(set) var approving: Set<ProviderID> = []
-    private var generation: [ProviderID: UInt] = [:]
+    var approving: Set<ProviderID> { Set(approvingSlots.filter(\.isPrimary).map(\.vendor)) }
+    func begin(_ id: ProviderID) -> UInt? { begin(.primary(id)) }
+    func cancel(_ id: ProviderID) { cancel(.primary(id)) }
+    func complete(_ id: ProviderID, generation: UInt) -> Bool { complete(.primary(id), generation: generation) }
 
-    func begin(_ id: ProviderID) -> UInt? {
-        if approving.contains(id) { return nil }
-        approving.insert(id)
+    private(set) var approvingSlots: Set<AccountSlotID> = []
+    private var generation: [AccountSlotID: UInt] = [:]
+
+    func begin(_ id: AccountSlotID) -> UInt? {
+        if approvingSlots.contains(id) { return nil }
+        approvingSlots.insert(id)
         generation[id, default: 0] &+= 1
         return generation[id]
     }
 
-    func cancel(_ id: ProviderID) {
+    func cancel(_ id: AccountSlotID) {
         generation[id, default: 0] &+= 1
-        approving.remove(id)
+        approvingSlots.remove(id)
     }
 
-    func complete(_ id: ProviderID, generation: UInt) -> Bool {
+    func complete(_ id: AccountSlotID, generation: UInt) -> Bool {
         guard self.generation[id] == generation else { return false }
-        return approving.remove(id) != nil
+        return approvingSlots.remove(id) != nil
     }
 }
 
@@ -46,6 +59,10 @@ struct SettingsView: View {
     @Bindable var preferences: Preferences
     let store: UsageStore
     var checkForUpdates: () -> Void = {}
+    var accountPaths = AccountPaths()
+    var loginRunner: (any AccountLoginPerforming)? = nil
+    private var runner: any AccountLoginPerforming { loginRunner ?? VendorAccountLoginRunner(paths: accountPaths) }
+    var loginCoordinator = AccountLoginCoordinator()
     #if !AGENTNOTCH_DEMO
     @State private var usageAccessError: String?
     @State private var grantCoordinator = UsageAccessGrantCoordinator()
@@ -71,10 +88,11 @@ struct SettingsView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         #if !AGENTNOTCH_DEMO
         .onDisappear {
-            for id in ProviderID.allCases where grantCoordinator.approving.contains(id) {
-                Keychain.clearApprovedSession(provider: id)
-                grantCoordinator.cancel(id)
-                Keychain.invalidatePendingGrant(provider: id)
+            loginCoordinator.cancelAll()
+            for slot in grantCoordinator.approvingSlots {
+                grantCoordinator.cancel(slot)
+                Keychain.invalidatePendingGrant(slot: slot)
+                Keychain.clearApprovedSession(slot: slot)
             }
         }
         #endif
@@ -99,64 +117,14 @@ struct SettingsView: View {
     private var assistants: some View {
         Section("Assistants") {
             VStack(spacing: 8) {
-                ForEach(ProviderID.allCases) { id in
-                    #if AGENTNOTCH_DEMO
-                    AccountRow(
-                        id: id,
-                        status: store.status(for: id),
-                        isEnabled: Binding(
-                            get: { !preferences.hiddenProviders.contains(id) },
-                            set: { preferences.setProvider(id, enabled: $0) }
-                        )
-                    )
-                    #else
-                    AccountRow(
-                        id: id,
-                        status: store.status(for: id),
-                        isEnabled: Binding(
-                            get: { preferences.usageAccessProviders.contains(id) },
-                            set: { allowed in
-                                if !allowed {
-                                    grantCoordinator.cancel(id)
-                                    Keychain.clearApprovedSession(provider: id)
-                                    preferences.setUsageAccess(id, allowed: false)
-                                    store.setEnabledProviders(preferences.usageAccessProviders)
-                                    usageAccessError = nil
-                                    return
-                                }
-                                guard let generation = grantCoordinator.begin(id) else { return }
-                                let providerID = id
-                                Task { @MainActor in
-                                    let outcome = await Task.detached { () -> Result<Void, Error> in
-                                        do {
-                                            try UsageAccessGrant.perform(providerID)
-                                            return .success(())
-                                        } catch {
-                                            return .failure(error)
-                                        }
-                                    }.value
-                                    guard grantCoordinator.complete(providerID, generation: generation) else {
-                                        return
-                                    }
-                                    switch outcome {
-                                    case .success:
-                                        preferences.setUsageAccess(providerID, allowed: true)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = nil
-                                    case .failure(let error):
-                                        if Keychain.isOverlappingGrant(error) { return }
-                                        preferences.setUsageAccess(providerID, allowed: false)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = (error as? UsageProviderError)?.message
-                                            ?? "macOS did not allow reading the existing sign-in."
-                                    }
-                                }
-                            }
-                        ),
-                        grantsUsageAccess: true,
-                        isApproving: grantCoordinator.approving.contains(id)
-                    )
-                    #endif
+                ForEach(ProviderID.allCases) { vendor in
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(preferences.allAccountSlots(for: vendor)) { slot in
+                            accountRow(slot)
+                        }
+                        addAccountControl(vendor)
+                            .padding(.leading, 12)
+                    }
                 }
             }
             #if !AGENTNOTCH_DEMO
@@ -171,6 +139,120 @@ struct SettingsView: View {
             #endif
         }
     }
+
+    private func accountRow(_ slot: AccountSlotID) -> some View {
+        let status = store.status(for: slot)
+        #if AGENTNOTCH_DEMO
+        return AccountRow(
+            id: slot.vendor, status: status,
+            isEnabled: Binding(
+                get: { preferences.visibleAccountSlots.contains(slot) },
+                set: { enabled in
+                    if slot.isPrimary {
+                        preferences.setProvider(slot.vendor, enabled: enabled)
+                    } else {
+                        preferences.setAccountAccess(slot, allowed: enabled)
+                    }
+                }
+            ),
+            title: preferences.displayTitle(for: slot, liveAccount: status.snapshot?.account)
+        )
+        #else
+        let signIn: (() -> Void)?
+        if !slot.isPrimary {
+            switch status {
+            case .needsAuth:
+                signIn = { loginCoordinator.reconnect(slot, preferences: preferences, store: store, runner: runner, paths: accountPaths) }
+            case .failed where preferences.enabledAccountSlots.contains(slot):
+                signIn = { loginCoordinator.reconnect(slot, preferences: preferences, store: store, runner: runner, paths: accountPaths) }
+            default:
+                signIn = nil
+            }
+        } else {
+            signIn = nil
+        }
+        let remove: (() -> Void)? = slot.isPrimary ? nil : {
+            grantCoordinator.cancel(slot)
+            Keychain.invalidatePendingGrant(slot: slot)
+            loginCoordinator.remove(slot, preferences: preferences, store: store, runner: runner)
+        }
+        return AccountRow(
+            id: slot.vendor, status: status,
+            isEnabled: Binding(
+                get: { preferences.enabledAccountSlots.contains(slot) },
+                set: { setAccess(slot, allowed: $0) }
+            ),
+            grantsUsageAccess: true,
+            isApproving: grantCoordinator.approvingSlots.contains(slot),
+            title: preferences.displayTitle(for: slot, liveAccount: status.snapshot?.account),
+            isAddedAccount: !slot.isPrimary,
+            signIn: signIn,
+            remove: remove,
+            signInDisabled: loginCoordinator.activeSlot(for: slot.vendor) != nil,
+            isToggleDisabled: loginCoordinator.activeSlot(for: slot.vendor) == slot
+        )
+        #endif
+    }
+
+    @ViewBuilder
+    private func addAccountControl(_ vendor: ProviderID) -> some View {
+        #if AGENTNOTCH_DEMO
+        Button("Add Account…") {}
+            .controlSize(.small)
+            .disabled(true)
+        #else
+        if loginCoordinator.activeSlot(for: vendor) != nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Waiting for browser sign-in…").settingsDetail()
+                Button("Cancel") { loginCoordinator.cancel(vendor) }
+                    .controlSize(.small)
+            }
+        } else {
+            Button("Add Account…") {
+                loginCoordinator.add(vendor, preferences: preferences, store: store, runner: runner, paths: accountPaths)
+            }
+            .controlSize(.small)
+            .accessibilityLabel("Add \(vendor.displayName) Account")
+        }
+        if let message = loginCoordinator.errors[vendor] {
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        #endif
+    }
+
+    #if !AGENTNOTCH_DEMO
+    private func setAccess(_ slot: AccountSlotID, allowed: Bool) {
+        if !allowed {
+            grantCoordinator.cancel(slot)
+            Keychain.clearApprovedSession(slot: slot)
+            preferences.setAccountAccess(slot, allowed: false)
+            store.setEnabledSlots(preferences.enabledAccountSlots)
+            usageAccessError = nil
+            return
+        }
+        guard let generation = grantCoordinator.begin(slot) else { return }
+        Task { @MainActor in
+            let outcome = await Task.detached { Result { try UsageAccessGrant.perform(slot) } }.value
+            guard grantCoordinator.complete(slot, generation: generation) else { return }
+            switch outcome {
+            case .success:
+                preferences.setAccountAccess(slot, allowed: true)
+                store.setEnabledSlots(preferences.enabledAccountSlots)
+                usageAccessError = nil
+            case .failure(let error):
+                if Keychain.isOverlappingGrant(error) { return }
+                preferences.setAccountAccess(slot, allowed: false)
+                store.setEnabledSlots(preferences.enabledAccountSlots)
+                usageAccessError = (error as? UsageProviderError)?.message
+                    ?? "macOS did not allow reading the existing sign-in."
+            }
+        }
+    }
+    #endif
 
     private var placement: some View {
         Section("Where the notch appears") {
@@ -468,6 +550,12 @@ struct AccountRow: View {
     @Binding var isEnabled: Bool
     var grantsUsageAccess: Bool = false
     var isApproving: Bool = false
+    var title: String? = nil
+    var isAddedAccount = false
+    var signIn: (() -> Void)? = nil
+    var remove: (() -> Void)? = nil
+    var signInDisabled = false
+    var isToggleDisabled = false
 
     var body: some View {
         SettingsCard {
@@ -482,14 +570,16 @@ struct AccountRow: View {
                 .frame(width: 32, height: 32)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(id.displayName)
+                    Text(verbatim: title ?? id.displayName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .font(.system(size: 13, weight: .medium))
                     Text(verbatim: statusText)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    if grantsUsageAccess {
+                    if grantsUsageAccess && !isAddedAccount {
                         Text("Allow usage access")
                             .font(.system(size: 11, weight: .medium))
                         Text(accessExplanation)
@@ -509,11 +599,20 @@ struct AccountRow: View {
                     .disabled(true)
                 }
 
+                if let signIn {
+                    Button("Sign In…", action: signIn)
+                        .controlSize(.small)
+                        .disabled(signInDisabled)
+                }
+                if let remove {
+                    Button("Remove", action: remove).controlSize(.small)
+                }
+
                 Toggle(grantsUsageAccess ? "Allow usage access" : "", isOn: $isEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .labelsHidden()
-                    .disabled(isApproving)
+                    .disabled(isApproving || isToggleDisabled)
             }
         }
     }
@@ -527,11 +626,18 @@ struct AccountRow: View {
         case .antigravity:
             "Reads usage from the Antigravity app on this Mac while it runs."
         case .grokBuild:
-            "Sends the existing Grok CLI access token only to cli-chat-proxy.grok.com. Shows the shared weekly allowance used by Grok Build, Grok Bot and Cursor."
+            "Reads Grok CLI usage via the installed Grok CLI or cli-chat-proxy.grok.com. Shows your Grok allowance and billing details."
         }
     }
 
-    private var statusText: String {
+    static func statusLabel(
+        id: ProviderID,
+        status: ProviderStatus,
+        isEnabled: Bool,
+        grantsUsageAccess: Bool,
+        isApproving: Bool,
+        isAddedAccount: Bool
+    ) -> String {
         if isApproving { return "Approving this sign-in…" }
         guard isEnabled else {
             if grantsUsageAccess { return UsageStore.disconnectedStatus }
@@ -539,11 +645,25 @@ struct AccountRow: View {
         }
         switch status {
         case .ready(let snapshot, _):
-            let who = [snapshot.account, snapshot.plan].compactMap { $0 }.joined(separator: " · ")
-            return who.isEmpty ? "Signed in through \(id.ownerTool)" : who
+            let who = [isAddedAccount ? nil : snapshot.account, snapshot.plan].compactMap { $0 }.joined(separator: " · ")
+            if who.isEmpty {
+                return isAddedAccount ? "Connected" : "Signed in through \(id.ownerTool)"
+            }
+            return who
         case .waiting: return "Waiting for the first reading"
         case .needsAuth(let message): return message
         case .failed(let message): return message
         }
+    }
+
+    private var statusText: String {
+        Self.statusLabel(
+            id: id,
+            status: status,
+            isEnabled: isEnabled,
+            grantsUsageAccess: grantsUsageAccess,
+            isApproving: isApproving,
+            isAddedAccount: isAddedAccount
+        )
     }
 }

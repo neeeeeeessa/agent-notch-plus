@@ -18,7 +18,9 @@ nonisolated struct NotchLayout {
     private var crossExtent: CGFloat {
         thickness + (isStacked ? NotchMetrics.crossMargin : max(NotchMetrics.crossMargin, NotchMetrics.tooltipHeightMargin))
     }
-    private var mainExtent: CGFloat { bodyLength + 2 * NotchMetrics.endMargin }
+    private var endMargin: CGFloat { NotchMetrics.endMargin(cells: cells, stacked: isStacked) }
+    private var pitch: CGFloat { isStacked ? NotchMetrics.stackPitch(cells: cells) : NotchMetrics.barPitch(cells: cells) }
+    private var mainExtent: CGFloat { bodyLength + 2 * endMargin }
 
     var panelSize: CGSize {
         isStacked ? CGSize(width: crossExtent, height: mainExtent) : CGSize(width: mainExtent, height: crossExtent)
@@ -52,7 +54,7 @@ nonisolated struct NotchLayout {
     // MARK: Body
 
     private var bodyMain: ClosedRange<CGFloat> {
-        NotchMetrics.endMargin...(NotchMetrics.endMargin + bodyLength)
+        endMargin...(endMargin + bodyLength)
     }
 
     var bodyRect: CGRect { rect(main: bodyMain, fromEdge: 0...thickness) }
@@ -81,10 +83,10 @@ nonisolated struct NotchLayout {
     private func ringMain(_ index: Int) -> CGFloat {
         if isStacked {
             return bodyMain.lowerBound + NotchMetrics.stackStartInset + NotchMetrics.ringDiameter / 2
-                + CGFloat(index) * NotchMetrics.stackPitch
+                + CGFloat(index) * pitch
         }
         return bodyMain.lowerBound + NotchMetrics.barEndInset + NotchMetrics.ringDiameter / 2
-            + CGFloat(index) * NotchMetrics.barPitch
+            + CGFloat(index) * pitch
     }
 
     func ringCenter(_ index: Int) -> CGPoint {
@@ -98,7 +100,7 @@ nonisolated struct NotchLayout {
     /// Hit area and view frame for a cell: ring plus label, upright.
     func cellRect(_ index: Int) -> CGRect {
         let ring = ringCenter(index)
-        let width = isStacked ? thickness : NotchMetrics.barPitch
+        let width = isStacked ? thickness : pitch - (cells > 4 ? 2 : 0)
         return CGRect(
             x: ring.x - width / 2,
             y: ring.y - NotchMetrics.ringDiameter / 2,

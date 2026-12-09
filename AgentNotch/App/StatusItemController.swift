@@ -35,20 +35,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let providers = preferences.visibleProviders
-        for id in providers {
-            let entry = NSMenuItem(title: readout(for: id), action: nil, keyEquivalent: "")
+        let slots = preferences.visibleAccountSlots
+        let counts = Dictionary(grouping: slots, by: \.vendor).mapValues(\.count)
+        for slot in slots {
+            let entry = NSMenuItem(title: readout(for: slot, disambiguate: !slot.isPrimary || (counts[slot.vendor] ?? 0) > 1), action: nil, keyEquivalent: "")
             entry.isEnabled = false
             menu.addItem(entry)
         }
-        if !providers.isEmpty {
+        if !slots.isEmpty {
             menu.addItem(.separator())
             menu.addItem(
                 withTitle: store.isRefreshing ? "Refreshing…" : "Refresh Now",
                 action: #selector(refresh), keyEquivalent: "r"
             ).target = self
         }
-        menu.addItem(withTitle: providers.isEmpty ? "Choose assistants…" : "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: slots.isEmpty ? "Choose assistants…" : "Settings…", action: #selector(openSettings), keyEquivalent: ",")
             .target = self
         let updates = menu.addItem(
             withTitle: "Check for Updates…",
@@ -81,15 +82,23 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             .target = self
     }
 
-    private func readout(for id: ProviderID) -> String {
-        switch store.status(for: id) {
+    private func readout(for slot: AccountSlotID, disambiguate: Bool) -> String {
+        let status = store.status(for: slot)
+        let vendor = slot.vendor.displayName
+        let title: String
+        if disambiguate, let account = status.snapshot?.account, !account.isEmpty {
+            title = "\(vendor) · \(account)"
+        } else {
+            title = preferences.displayTitle(for: slot)
+        }
+        switch status {
         case .ready(let snapshot, let stale):
             let percent =
                 snapshot.headline.map { "\(Int(($0.usedFraction * 100).rounded()))%" } ?? "--"
-            return "\(id.displayName)  \(percent)\(stale ? " (stale)" : "")"
-        case .waiting: return "\(id.displayName)  waiting"
-        case .needsAuth: return "\(id.displayName)  signed out"
-        case .failed: return "\(id.displayName)  unavailable"
+            return "\(title)  \(percent)\(stale ? " (stale)" : "")"
+        case .waiting: return "\(title)  waiting"
+        case .needsAuth: return "\(title)  signed out"
+        case .failed: return "\(title)  unavailable"
         }
     }
 

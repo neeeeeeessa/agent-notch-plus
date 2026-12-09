@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import os
 
-/// Owns the providers, schedules refreshes and keeps the last good reading per provider.
+/// Owns the providers, schedules refreshes and keeps the last good reading per account.
 @Observable
 final class UsageStore {
     private static let log = Logger(subsystem: "io.github.neeeeeeessa.AgentNotchPlus", category: "UsageStore")
@@ -19,38 +19,39 @@ final class UsageStore {
     /// How long a fresh reading stays bright after a 429. Older readings dim without a new request.
     static let rateLimitedReadingGrace: TimeInterval = 300
 
-    private(set) var statuses: [ProviderID: ProviderStatus] = [:]
-    private(set) var refreshing: Set<ProviderID> = []
+    private(set) var statusesBySlot: [AccountSlotID: ProviderStatus] = [:]
+    private(set) var refreshingSlots: Set<AccountSlotID> = []
     /// Showing an older reading because the owning tool's sign-in expired. Using that tool renews it.
-    private(set) var awaitingOwnerTool: Set<ProviderID> = []
+    private(set) var awaitingOwnerToolSlots: Set<AccountSlotID> = []
     /// Last non-empty batch of limit transitions. Tests read this; the notch consumes `onLimitEvents`.
     private(set) var latestLimitEvents: [LimitEvent] = []
     /// Increments only when a transition is published, so a silent refresh is observable.
     private(set) var limitEventRevision = 0
     var onLimitEvents: ([LimitEvent]) -> Void = { _ in }
 
-    private let providers: [ProviderID: any UsageProvider]
+    private var providersBySlot: [AccountSlotID: any UsageProvider]
     private let gate = NSLock()
     /// `nil` at init means every injected provider (demo and existing tests). Live boot passes an explicit set.
-    private var enabledProviders: Set<ProviderID>
+    private var enabledSlots: Set<AccountSlotID>
     /// Bumped on revoke so a finished request cannot publish after disable or a later re-enable.
-    private var requestGeneration: [ProviderID: UInt] = [:]
+    private var requestGeneration: [AccountSlotID: UInt] = [:]
     /// Requests at or after this instant are allowed again. A 429 must not be retried immediately.
-    private var cooldownUntil: [ProviderID: Date] = [:]
+    private var cooldownUntil: [AccountSlotID: Date] = [:]
     /// Account key the cooldown was recorded for. A missing or nil entry cannot confirm the cooldown.
-    private var cooldownBinding: [ProviderID: String?] = [:]
+    private var cooldownBinding: [AccountSlotID: String?] = [:]
     private var timer: Timer?
-    private var inFlight: [ProviderID: Task<Void, Never>] = [:]
+    private var pausedSlots: Set<AccountSlotID> = []
+    private var inFlight: [AccountSlotID: Task<Void, Never>] = [:]
     private var wakeObserver: NSObjectProtocol?
     /// Drops a rejected RAM sign-in. Defaults to the process session store. Tests pass a spy.
-    private let revokeCredential: (ProviderID) -> Void
+    private let revokeCredential: (AccountSlotID) -> Void
     /// Clock for rate-limit decisions. Tests pass a fake clock.
     private let now: () -> Date
     /// Where the last reading per provider survives a restart. nil keeps readings in RAM only.
     private let savedReadings: UserDefaults?
     static let savedReadingsKey = "lastReadings.v1"
     /// Shown from `savedReadings` and not yet replaced. No account key survives a restart, so these skip the account check.
-    private var restored: Set<ProviderID> = []
+    private var restored: Set<AccountSlotID> = []
 
     init(
         providers: [any UsageProvider],
@@ -58,30 +59,86 @@ final class UsageStore {
         enabledProviders: Set<ProviderID>? = nil,
         revokeCredential: @escaping (ProviderID) -> Void = { Keychain.clearApprovedSession(provider: $0) },
         now: @escaping () -> Date = { Date() },
-        savedReadings: UserDefaults? = nil
+        savedReadings: UserDefaults? = nil,
+        enabledSlots: Set<AccountSlotID>? = nil,
+        revokeSlotCredential: ((AccountSlotID) -> Void)? = nil
     ) {
-        self.providers = Dictionary(uniqueKeysWithValues: providers.map { ($0.id, $0) })
-        self.revokeCredential = revokeCredential
+        let bySlot = Dictionary(uniqueKeysWithValues: providers.map { ($0.slot, $0) })
+        self.providersBySlot = bySlot
+        self.revokeCredential = revokeSlotCredential ?? { slot in
+            if slot.isPrimary {
+                revokeCredential(slot.vendor)
+            } else {
+                Keychain.clearApprovedSession(slot: slot)
+            }
+        }
         self.now = now
         self.savedReadings = savedReadings
         _ = defaults
-        let enabled = enabledProviders ?? Set(self.providers.keys)
-        self.enabledProviders = enabled
+        let enabled = enabledSlots ?? enabledProviders.map { Set($0.map(AccountSlotID.primary)) }
+            ?? Set(bySlot.keys)
+        self.enabledSlots = enabled
         let saved = loadSavedReadings()
-        for id in self.providers.keys {
-            if enabled.contains(id), let snapshot = saved[id] {
-                statuses[id] = .ready(snapshot, stale: true)
-                restored.insert(id)
+        for slot in self.providersBySlot.keys {
+            if enabled.contains(slot), let snapshot = saved[slot] {
+                statusesBySlot[slot] = .ready(snapshot, stale: true)
+                restored.insert(slot)
             } else {
-                statuses[id] = enabled.contains(id) ? .waiting : .failed(Self.disconnectedStatus)
+                statusesBySlot[slot] = enabled.contains(slot) ? .waiting : .failed(Self.disconnectedStatus)
             }
         }
     }
 
-    var isRefreshing: Bool { !refreshing.isEmpty }
+    var isRefreshing: Bool { !refreshingSlots.isEmpty }
 
-    func status(for id: ProviderID) -> ProviderStatus {
-        statuses[id] ?? .waiting
+    func status(for slot: AccountSlotID) -> ProviderStatus {
+        statusesBySlot[slot] ?? .waiting
+    }
+
+    var statuses: [ProviderID: ProviderStatus] {
+        Dictionary(uniqueKeysWithValues: statusesBySlot.compactMap { slot, status in
+            slot.isPrimary ? (slot.vendor, status) : nil
+        })
+    }
+
+    var refreshing: Set<ProviderID> { Set(refreshingSlots.filter(\.isPrimary).map(\.vendor)) }
+    var awaitingOwnerTool: Set<ProviderID> { Set(awaitingOwnerToolSlots.filter(\.isPrimary).map(\.vendor)) }
+
+    func status(for provider: ProviderID) -> ProviderStatus { status(for: .primary(provider)) }
+    func isAwaitingOwnerTool(_ slot: AccountSlotID) -> Bool { awaitingOwnerToolSlots.contains(slot) }
+    func refreshTask(for provider: ProviderID) -> Task<Void, Never>? { refreshTask(for: .primary(provider)) }
+    func refresh(_ provider: ProviderID, manual: Bool = false) { refresh(.primary(provider), manual: manual) }
+
+    func registerProvider(_ provider: any UsageProvider) {
+        guard providersBySlot[provider.slot] == nil else { return }
+        providersBySlot[provider.slot] = provider
+        statusesBySlot[provider.slot] = .failed(Self.disconnectedStatus)
+    }
+
+    func removeSlot(_ slot: AccountSlotID) {
+        guard !slot.isPrimary else { return }
+        gate.withLock { _ = enabledSlots.remove(slot) }
+        revoke(slot)
+        pausedSlots.remove(slot)
+        providersBySlot.removeValue(forKey: slot)
+        statusesBySlot.removeValue(forKey: slot)
+    }
+
+    /// Reauthentication waits for any renewal already using the same account directory.
+    func pauseRefresh(for slot: AccountSlotID) -> Task<Void, Never>? {
+        pausedSlots.insert(slot)
+        return cancelRefresh(for: slot)
+    }
+
+    func resumeRefresh(for slot: AccountSlotID) {
+        pausedSlots.remove(slot)
+    }
+
+    func resetReading(for slot: AccountSlotID) {
+        guard providersBySlot[slot] != nil, isEnabled(slot) else { return }
+        providersBySlot[slot]?.resetManualBackoff()
+        revoke(slot, clearCredential: false)
+        statusesBySlot[slot] = .waiting
     }
 
     /// Starts periodic polling and refreshes immediately.
@@ -104,66 +161,70 @@ final class UsageStore {
         }
     }
 
-    /// Replaces the live allow-list. Revoked providers drop in-flight work and snapshots. Newly allowed providers refresh alone.
+    /// Replaces the live allow-list. Revoked accounts drop in-flight work and snapshots. Newly allowed accounts refresh immediately.
     func setEnabledProviders(_ ids: Set<ProviderID>) {
-        let previous: Set<ProviderID>
+        setEnabledSlots(enabledSlots.filter { !$0.isPrimary }.union(ids.map(AccountSlotID.primary)))
+    }
+
+    func setEnabledSlots(_ ids: Set<AccountSlotID>) {
+        let previous: Set<AccountSlotID>
         gate.lock()
-        previous = enabledProviders
-        enabledProviders = ids.intersection(Set(providers.keys))
-        let current = enabledProviders
+        previous = enabledSlots
+        enabledSlots = ids.intersection(Set(providersBySlot.keys))
+        let current = enabledSlots
         gate.unlock()
-        for id in providers.keys where previous.contains(id) && !current.contains(id) {
-            revoke(id)
+        for slot in providersBySlot.keys where previous.contains(slot) && !current.contains(slot) {
+            revoke(slot)
         }
-        for id in providers.keys where current.contains(id) && !previous.contains(id) {
-            refresh(id, manual: id == .antigravity)
+        for slot in providersBySlot.keys where current.contains(slot) && !previous.contains(slot) {
+            refresh(slot, manual: slot.vendor == .antigravity)
         }
     }
 
     func refreshAll(manual: Bool = false) {
-        for id in providers.keys where isEnabled(id) {
-            refresh(id, manual: manual)
+        for slot in providersBySlot.keys where isEnabled(slot) {
+            refresh(slot, manual: manual)
         }
     }
 
-    func refreshTask(for id: ProviderID) -> Task<Void, Never>? { inFlight[id] }
+    func refreshTask(for slot: AccountSlotID) -> Task<Void, Never>? { inFlight[slot] }
 
-    func refresh(_ id: ProviderID, manual: Bool = false) {
-        guard let provider = providers[id] else { return }
-        guard isEnabled(id) else { return }
-        if manual { (provider as? AntigravityProvider)?.resetDiscoveryBackoff() }
-        if inFlight[id] != nil {
-            Self.log.debug("refresh skipped: one already in flight for \(id.rawValue)")
+    func refresh(_ slot: AccountSlotID, manual: Bool = false) {
+        guard let provider = providersBySlot[slot] else { return }
+        guard isEnabled(slot), !pausedSlots.contains(slot) else { return }
+        if manual { provider.resetManualBackoff() }
+        if inFlight[slot] != nil {
+            Self.log.debug("refresh skipped: one already in flight for \(slot.vendor.rawValue)")
             return
         }
         let current = now()
-        if let until = cooldownUntil[id], current < until {
+        if let until = cooldownUntil[slot], current < until {
             // A cooldown recorded for another account, or for one we cannot confirm, must not block the new account.
             let cooldownIsUnconfirmed: Bool
-            if case .key(let key) = providers[id]?.currentAccountBinding() {
-                let stored = cooldownBinding[id] ?? nil
+            if case .key(let key) = providersBySlot[slot]?.currentAccountBinding() {
+                let stored = cooldownBinding[slot] ?? nil
                 cooldownIsUnconfirmed = key == nil || stored == nil || stored != key
             } else {
                 cooldownIsUnconfirmed = false
             }
             if cooldownIsUnconfirmed {
-                statuses[id] = .failed(Self.unconfirmedAccountStatus)
-                cooldownUntil[id] = nil
-                cooldownBinding.removeValue(forKey: id)
+                statusesBySlot[slot] = .failed(Self.unconfirmedAccountStatus(for: slot))
+                cooldownUntil[slot] = nil
+                cooldownBinding.removeValue(forKey: slot)
             } else {
                 // The poll is suppressed, but a reading past the grace window still has to dim.
-                if case .ready(let snapshot, false) = statuses[id],
+                if case .ready(let snapshot, false) = statusesBySlot[slot],
                     current.timeIntervalSince(snapshot.fetchedAt) > Self.rateLimitedReadingGrace
                 {
-                    statuses[id] = .ready(snapshot, stale: true)
+                    statusesBySlot[slot] = .ready(snapshot, stale: true)
                 }
-                Self.log.debug("refresh skipped: rate limit cooldown for \(id.rawValue)")
+                Self.log.debug("refresh skipped: rate limit cooldown for \(slot.vendor.rawValue)")
                 return
             }
         }
-        let token = currentGeneration(id)
-        refreshing.insert(id)
-        inFlight[id] = Task { [weak self] in
+        let token = currentGeneration(slot)
+        refreshingSlots.insert(slot)
+        inFlight[slot] = Task { [weak self] in
             let outcome: Result<ProviderSnapshot, Error>
             do {
                 outcome = .success(try await provider.fetch())
@@ -171,135 +232,141 @@ final class UsageStore {
                 outcome = .failure(error)
             }
             guard let self else { return }
-            guard self.currentGeneration(id) == token, self.isEnabled(id) else { return }
-            self.apply(outcome, for: id)
-            guard self.currentGeneration(id) == token else { return }
-            self.inFlight[id] = nil
-            self.refreshing.remove(id)
+            guard self.currentGeneration(slot) == token, self.isEnabled(slot) else { return }
+            self.apply(outcome, for: slot)
+            guard self.currentGeneration(slot) == token else { return }
+            self.inFlight[slot] = nil
+            self.refreshingSlots.remove(slot)
         }
     }
 
-    private func isEnabled(_ id: ProviderID) -> Bool {
+    private func isEnabled(_ slot: AccountSlotID) -> Bool {
         gate.lock()
         defer { gate.unlock() }
-        return enabledProviders.contains(id)
+        return enabledSlots.contains(slot)
     }
 
-    private func currentGeneration(_ id: ProviderID) -> UInt {
+    private func currentGeneration(_ slot: AccountSlotID) -> UInt {
         gate.lock()
         defer { gate.unlock() }
-        return requestGeneration[id] ?? 0
+        return requestGeneration[slot] ?? 0
     }
 
-    private func revoke(_ id: ProviderID) {
-        Keychain.clearApprovedSession(provider: id)
-        gate.lock()
-        requestGeneration[id, default: 0] &+= 1
-        gate.unlock()
-        inFlight[id]?.cancel()
-        inFlight[id] = nil
-        refreshing.remove(id)
-        cooldownUntil[id] = nil
-        cooldownBinding.removeValue(forKey: id)
-        statuses[id] = .failed(Self.disconnectedStatus)
-        latestLimitEvents.removeAll { $0.provider == id }
-        awaitingOwnerTool.remove(id)
-        restored.remove(id)
-        saveReading(nil, for: id)
+    @discardableResult
+    private func cancelRefresh(for slot: AccountSlotID) -> Task<Void, Never>? {
+        gate.withLock { requestGeneration[slot, default: 0] &+= 1 }
+        let task = inFlight.removeValue(forKey: slot)
+        task?.cancel()
+        refreshingSlots.remove(slot)
+        return task
     }
 
-    private static let unconfirmedAccountStatus =
-        "Grok account changed or could not be confirmed; waiting for a new reading"
+    private func revoke(_ slot: AccountSlotID, clearCredential: Bool = true) {
+        if clearCredential { Keychain.clearApprovedSession(slot: slot) }
+        cancelRefresh(for: slot)
+        cooldownUntil[slot] = nil
+        cooldownBinding.removeValue(forKey: slot)
+        statusesBySlot[slot] = .failed(Self.disconnectedStatus)
+        latestLimitEvents.removeAll { $0.slot == slot }
+        awaitingOwnerToolSlots.remove(slot)
+        restored.remove(slot)
+        saveReading(nil, for: slot)
+    }
 
-    private func apply(_ outcome: Result<ProviderSnapshot, Error>, for id: ProviderID) {
-        let previousStatus = statuses[id]
+    private static func unconfirmedAccountStatus(for slot: AccountSlotID) -> String {
+        "\(slot.vendor.displayName) account changed or could not be confirmed; waiting for a new reading"
+    }
+
+    private func apply(_ outcome: Result<ProviderSnapshot, Error>, for slot: AccountSlotID) {
+        let previousStatus = statusesBySlot[slot]
         let previous = previousStatus?.snapshot
         switch outcome {
         case .success(let snapshot):
-            cooldownUntil[id] = nil
-            cooldownBinding.removeValue(forKey: id)
+            guard snapshot.id == slot.vendor else { return }
+            cooldownUntil[slot] = nil
+            cooldownBinding.removeValue(forKey: slot)
             // An in-flight success can land after the signed-in account changed. Do not publish it.
-            if case .key(let k) = providers[id]?.currentAccountBinding(),
+            if case .key(let k) = providersBySlot[slot]?.currentAccountBinding(),
                 k == nil || snapshot.accountBinding == nil || k != snapshot.accountBinding
             {
-                statuses[id] = .failed(Self.unconfirmedAccountStatus)
-                Self.log.notice("\(id.rawValue, privacy: .public) usage dropped: account changed")
+                statusesBySlot[slot] = .failed(Self.unconfirmedAccountStatus(for: slot))
+                Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage dropped: account changed")
                 break
             }
             // A successful read carries its own binding, so no second local auth read is needed.
             // Readings from different accounts must not produce exhausted or reset transitions.
             // A reading restored after a restart is not a baseline, so overnight resets do not announce on launch.
             let bindingMatches = previous?.accountBinding == snapshot.accountBinding
-                && (id != .antigravity || snapshot.accountBinding != nil)
-            let sameAccount = !restored.contains(id) && bindingMatches ? previous : nil
-            let events = LimitEvent.detect(previous: sameAccount, current: snapshot, now: Date())
-            statuses[id] = .ready(snapshot, stale: snapshot.sourceIsStale)
-            awaitingOwnerTool.remove(id)
-            restored.remove(id)
-            saveReading(snapshot, for: id)
-            Self.log.notice("\(id.rawValue, privacy: .public) usage ready")
+                && (slot.vendor != .antigravity || !slot.isPrimary || snapshot.accountBinding != nil)
+            let sameAccount = !restored.contains(slot) && bindingMatches ? previous : nil
+            let events = LimitEvent.detect(previous: sameAccount, current: snapshot, slot: slot, now: Date())
+            statusesBySlot[slot] = .ready(snapshot, stale: snapshot.sourceIsStale)
+            awaitingOwnerToolSlots.remove(slot)
+            restored.remove(slot)
+            saveReading(snapshot, for: slot)
+            Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage ready")
             if !events.isEmpty {
                 latestLimitEvents = events
                 limitEventRevision += 1
                 onLimitEvents(events)
             }
         case .failure(let error):
-            let binding = providers[id]?.currentAccountBinding() ?? .notApplicable
-            let previousForAccount = previousReading(previous, for: id, binding: binding)
-            awaitingOwnerTool.remove(id)
+            let binding = providersBySlot[slot]?.currentAccountBinding() ?? .notApplicable
+            let previousForAccount = previousReading(previous, for: slot, binding: binding)
+            awaitingOwnerToolSlots.remove(slot)
             switch error {
             case UsageProviderError.authenticationRejected(let message):
-                revokeCredential(id)
-                statuses[id] = .needsAuth(message)
-                restored.remove(id)
-                Self.log.notice("\(id.rawValue, privacy: .public) usage needs authentication")
+                revokeCredential(slot)
+                statusesBySlot[slot] = .needsAuth(message)
+                restored.remove(slot)
+                Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage needs authentication")
             case UsageProviderError.needsAuth(let message):
-                revokeCredential(id)
+                revokeCredential(slot)
                 // The last reading stays up, dated, until the owning tool renews its sign-in.
-                if let previous {
-                    statuses[id] = .ready(previous, stale: true)
-                    awaitingOwnerTool.insert(id)
+                if slot.isPrimary, let previous {
+                    statusesBySlot[slot] = .ready(previous, stale: true)
+                    awaitingOwnerToolSlots.insert(slot)
                 } else {
-                    statuses[id] = .needsAuth(message)
+                    statusesBySlot[slot] = .needsAuth(message)
                 }
-                Self.log.notice("\(id.rawValue, privacy: .public) usage needs authentication")
+                Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage needs authentication")
             case UsageProviderError.rateLimited(let retryAfter):
                 let current = now()
                 let requested = retryAfter ?? Self.rateLimitDefaultCooldown
                 let delay = min(max(requested, Self.rateLimitMinCooldown), Self.rateLimitMaxCooldown)
-                cooldownUntil[id] = current.addingTimeInterval(delay)
+                cooldownUntil[slot] = current.addingTimeInterval(delay)
                 switch binding {
                 case .key(let k):
-                    cooldownBinding.updateValue(k, forKey: id)
+                    cooldownBinding.updateValue(k, forKey: slot)
                 case .notApplicable:
-                    cooldownBinding.removeValue(forKey: id)
+                    cooldownBinding.removeValue(forKey: slot)
                 }
                 if let snapshot = previousForAccount {
                     // A 429 must not fade a reading that is still inside the grace window.
                     let agedOut = current.timeIntervalSince(snapshot.fetchedAt) > Self.rateLimitedReadingGrace
                     let stale = previousStatus?.isStale == true || snapshot.sourceIsStale || agedOut
-                    statuses[id] = .ready(snapshot, stale: stale)
+                    statusesBySlot[slot] = .ready(snapshot, stale: stale)
                 } else {
-                    statuses[id] = .failed(failureText(previous: previous, binding: binding, fallback: UsageProviderError.rateLimited(retryAfter: retryAfter).message))
+                    statusesBySlot[slot] = .failed(failureText(for: slot, previous: previous, binding: binding, fallback: UsageProviderError.rateLimited(retryAfter: retryAfter).message))
                 }
-                Self.log.notice("\(id.rawValue, privacy: .public) usage rate limited")
+                Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage rate limited")
             case let providerError as UsageProviderError:
-                statuses[id] = previousForAccount.map { .ready($0, stale: true) }
-                    ?? .failed(failureText(previous: previous, binding: binding, fallback: providerError.message))
-                Self.log.notice("\(id.rawValue, privacy: .public) usage failed: \(providerError.message, privacy: .public)")
+                statusesBySlot[slot] = previousForAccount.map { .ready($0, stale: true) }
+                    ?? .failed(failureText(for: slot, previous: previous, binding: binding, fallback: providerError.message))
+                Self.log.notice("\(slot.vendor.rawValue, privacy: .public) usage failed: \(providerError.message, privacy: .public)")
             default:
-                Self.log.error("\(id.rawValue) refresh failed: \(error.localizedDescription)")
-                statuses[id] = previousForAccount.map { .ready($0, stale: true) }
-                    ?? .failed(failureText(previous: previous, binding: binding, fallback: "Couldn't read usage"))
+                Self.log.error("\(slot.vendor.rawValue) refresh failed: \(error.localizedDescription)")
+                statusesBySlot[slot] = previousForAccount.map { .ready($0, stale: true) }
+                    ?? .failed(failureText(for: slot, previous: previous, binding: binding, fallback: "Couldn't read usage"))
             }
         }
     }
 
     /// Keeps a reading only when it still belongs to the account the provider would fetch.
-    private func previousReading(_ previous: ProviderSnapshot?, for id: ProviderID, binding: AccountBindingCheck)
+    private func previousReading(_ previous: ProviderSnapshot?, for slot: AccountSlotID, binding: AccountBindingCheck)
         -> ProviderSnapshot?
     {
-        if restored.contains(id) { return previous }
+        if restored.contains(slot) { return previous }
         switch binding {
         case .notApplicable:
             return previous
@@ -309,35 +376,37 @@ final class UsageStore {
         }
     }
 
-    private func failureText(previous: ProviderSnapshot?, binding: AccountBindingCheck, fallback: String) -> String {
+    private func failureText(for slot: AccountSlotID, previous: ProviderSnapshot?, binding: AccountBindingCheck, fallback: String) -> String {
         if previous != nil, case .key = binding {
-            return Self.unconfirmedAccountStatus
+            return Self.unconfirmedAccountStatus(for: slot)
         }
         return fallback
     }
 
-    private func loadSavedReadings() -> [ProviderID: ProviderSnapshot] {
+    private func loadSavedReadings() -> [AccountSlotID: ProviderSnapshot] {
         guard let data = savedReadings?.data(forKey: Self.savedReadingsKey),
             let decoded = try? JSONDecoder().decode([String: ProviderSnapshot].self, from: data)
         else { return [:] }
-        var readings: [ProviderID: ProviderSnapshot] = [:]
-        for (key, snapshot) in decoded {
-            guard let id = ProviderID(rawValue: key), snapshot.id == id else { continue }
-            readings[id] = snapshot
+        var readings: [AccountSlotID: ProviderSnapshot] = [:]
+        for (key, var snapshot) in decoded {
+            guard let slot = AccountSlotID(rawValue: key), snapshot.id == slot.vendor else { continue }
+            snapshot.account = nil
+            snapshot.sessions = []
+            readings[slot] = snapshot
         }
         return readings
     }
 
     /// Usage numbers and times only. Account names and live sessions are not written; the account key is never encoded.
-    private func saveReading(_ snapshot: ProviderSnapshot?, for id: ProviderID) {
+    private func saveReading(_ snapshot: ProviderSnapshot?, for slot: AccountSlotID) {
         guard let savedReadings else { return }
         var readings = Dictionary(uniqueKeysWithValues: loadSavedReadings().map { ($0.key.rawValue, $0.value) })
         if var snapshot {
             snapshot.account = nil
             snapshot.sessions = []
-            readings[id.rawValue] = snapshot
+            readings[slot.rawValue] = snapshot
         } else {
-            readings.removeValue(forKey: id.rawValue)
+            readings.removeValue(forKey: slot.rawValue)
         }
         guard let data = try? JSONEncoder().encode(readings) else { return }
         savedReadings.set(data, forKey: Self.savedReadingsKey)

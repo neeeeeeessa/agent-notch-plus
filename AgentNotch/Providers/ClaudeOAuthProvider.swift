@@ -4,24 +4,33 @@ import OSLog
 nonisolated struct ClaudeOAuthProvider: UsageProvider {
     private static let log = Logger(subsystem: "io.github.neeeeeeessa.AgentNotchPlus", category: "ClaudeOAuth")
     var id: ProviderID { .claude }
+    var slot: AccountSlotID = .primary(.claude)
+    var configDirectory: URL? = nil
 
     private static let usageWithResetsEndpoint = URL(string: ProviderHTTP.claudeUsageWithResetsURL)!
 
     /// Reads Claude Code's existing keychain item only while `fetch` runs. The access token is a local.
+    @concurrent
     func fetch() async throws -> ProviderSnapshot {
+        let authHint = slot.isPrimary ? Self.renewInClaudeCode : "Sign in to Claude in Settings to update your usage"
+        let service = ClaudeOAuthStore.keychainService(forConfigDirectory: configDirectory)
+        guard Keychain.slot(for: service) == slot else {
+            throw UsageProviderError.needsAuth(authHint)
+        }
         guard
             let data = try Keychain.data(
-                service: ClaudeOAuthStore.claudeCodeService, dataProtection: false)
+                service: service, dataProtection: false)
         else {
-            throw UsageProviderError.needsAuth(Self.renewInClaudeCode)
+            throw UsageProviderError.needsAuth(authHint)
         }
         guard let session = ClaudeOAuthSession.fromClaudeCodeBlob(data) else {
-            throw UsageProviderError.needsAuth(Self.renewInClaudeCode)
+            throw UsageProviderError.needsAuth(authHint)
         }
         guard session.expires > Date() else {
-            throw UsageProviderError.needsAuth(Self.renewInClaudeCode)
+            throw UsageProviderError.needsAuth(authHint)
         }
         let accessToken = session.accessToken
+        let account = accountEmail()
         let body = try await ProviderHTTP.get(
             url: Self.usageWithResetsEndpoint,
             headers: [
@@ -29,19 +38,28 @@ nonisolated struct ClaudeOAuthProvider: UsageProvider {
                 "anthropic-beta": "oauth-2025-04-20",
                 "Accept": "application/json",
             ],
-            authFailed: Self.renewInClaudeCode
+            authFailed: authHint
         )
         let root = try ProviderJSON.object(body)
         return ProviderSnapshot(
             id: .claude,
-            account: nil,
+            account: account,
             plan: nil,
             windows: windows(from: root),
             sessions: [],
             fetchedAt: Date(),
             // The API withholds resets from this client; fall back to the last claude.ai page capture.
-            resetCredits: resetCredits(from: root) ?? ClaudeResetsPage.load()
+            resetCredits: resetCredits(from: root) ?? (slot.isPrimary ? ClaudeResetsPage.load() : nil),
+            accountBinding: AccountIdentity.digest(account.map { "claude:\($0.lowercased())" } ?? "claude-tok:\(accessToken)")
         )
+    }
+
+    private func accountEmail() -> String? {
+        let directory = configDirectory ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        guard let data = AccountPaths.readOwnedFile(directory.appendingPathComponent(".claude.json"), limit: 4 * 1024 * 1024),
+            let root = try? ProviderJSON.object(data), let oauth = root["oauthAccount"] as? [String: Any]
+        else { return nil }
+        return AccountIdentity.text(oauth["emailAddress"])
     }
 
     static let renewInClaudeCode =

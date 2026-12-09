@@ -12,13 +12,13 @@ Agent Notch Plus puts Claude, Codex, Grok, and Antigravity usage in the Mac notc
 
 The circles sit on the edge of the screen. Hover one for its detail card. Click one to refresh that circle only.
 
-You choose which assistants appear. Each one has a single switch in Settings. When it is on, the app reads that assistant's usage and shows its circle. When it is off, the circle leaves the notch and nothing is read. With every switch off, the notch shows a **Choose assistants** button that opens Settings.
+Each account has its own switch in Settings. Turn it on to read usage and show its circle. Enabled accounts are grouped by assistant in the notch. With every switch off, the notch shows a **Choose assistants** button that opens Settings.
 
 The Antigravity circle follows your Gemini 5-hour limit. Its card lists the Gemini and the Claude + GPT limits, each with a 5-hour and a weekly window and its reset time.
 
 You can put the notch on the right, left, top, or bottom edge. It can stay open, collapse to a pill that opens when you reach it, or stay hidden. The app icon can live in the Dock, in the menu bar, or nowhere.
 
-The app does not create an account. Claude uses the sign-in Claude Code already saved. Codex uses the sign-in Codex already saved. Grok uses the sign-in the Grok CLI already saved. Antigravity reads usage from the local Antigravity app while it runs.
+The built-in rows use the sign-ins already available to Claude Code, Codex, the Grok CLI, and Antigravity on this Mac.
 
 ## Changes from Agent Notch
 
@@ -69,6 +69,12 @@ Open Settings from the menu bar icon, or from the Dock icon if you left the app 
 - Codex reads `~/.codex/auth.json` when that file is readable. Otherwise it asks for the Codex Auth keychain item.
 - Grok reads `~/.grok/auth.json`. Sign in with the Grok CLI before you turn that switch on.
 - Antigravity needs no permission prompt. It reads usage from the Antigravity app while it runs, so open Antigravity and sign in. When Antigravity is closed, its circle keeps the last reading, dimmed, and updates again once you reopen it. After 15 minutes without an update, or once that limit's reset time has passed, the circle shows the reading's age (for example `1h`) instead of an old percentage. This applies to every assistant.
+
+## Add another account
+
+Choose **Add Account…** under Claude, ChatGPT, Grok, or Antigravity in Settings. The vendor’s official CLI opens browser sign-in. When sign-in finishes, the new account is enabled and appears in the notch. Use **Sign In…** to reconnect an expired account or **Remove** to disconnect it.
+
+Each added account has a private `0700` directory at `~/.config/agent-notch-plus/accounts/<vendor>/<uuid>`, separate from the vendor’s main sign-in.
 
 ## Releasing
 

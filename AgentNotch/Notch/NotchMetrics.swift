@@ -69,13 +69,31 @@ nonisolated enum NotchMetrics {
     /// Room kept below or above a top or bottom bar for the tallest card.
     static let tooltipHeightMargin: CGFloat = tooltipMaxHeight + tooltipTailLength + tooltipGap + 12
 
+    private static let stackFixedLength = stackStartInset + cellHeight + stackEndInset
+    private static let barFixedLength = 2 * barEndInset + ringDiameter
+
+    static func stackPitch(cells: Int) -> CGFloat {
+        guard cells > 4 else { return stackPitch }
+        return max(cellHeight + 6, min(stackPitch, (510 - stackFixedLength) / CGFloat(cells - 1)))
+    }
+
+    static func barPitch(cells: Int) -> CGFloat {
+        guard cells > 4 else { return barPitch }
+        return max(ringDiameter + 14, min(barPitch, (820 - barFixedLength) / CGFloat(cells - 1)))
+    }
+
+    static func endMargin(cells: Int, stacked: Bool) -> CGFloat {
+        guard cells > 4, stacked else { return endMargin }
+        return max(64, min(endMargin, (780 - bodyLength(cells: cells, stacked: true)) / 2))
+    }
+
     static func bodyLength(cells: Int, stacked: Bool) -> CGFloat {
         if cells == 0 { return stacked ? 66 : 134 }
         let count = max(cells, 1)
         if stacked {
-            return stackStartInset + ringDiameter / 2 + CGFloat(count - 1) * stackPitch + ringToLabel + labelHeight / 2
+            return stackStartInset + ringDiameter / 2 + CGFloat(count - 1) * stackPitch(cells: cells) + ringToLabel + labelHeight / 2
                 + stackEndInset
         }
-        return 2 * barEndInset + ringDiameter + CGFloat(count - 1) * barPitch
+        return 2 * barEndInset + ringDiameter + CGFloat(count - 1) * barPitch(cells: cells)
     }
 }

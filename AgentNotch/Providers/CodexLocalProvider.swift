@@ -2,15 +2,37 @@ import Foundation
 
 nonisolated struct CodexLocalProvider: UsageProvider {
     var id: ProviderID { .codex }
+    var slot: AccountSlotID = .primary(.codex)
+    var authFileURL: URL? = nil
+    var renewal: CodexCLIRenewal? = nil
 
     private static let usageURL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
     private static let resetCreditsURL = URL(string: ProviderHTTP.codexResetCreditsURL)!
 
     static let sessionLogScanningDisabled = "Session log scanning is disabled"
 
+    private var authMessage: String {
+        slot.isPrimary ? "Sign in to ChatGPT to read your usage" : "Sign in to ChatGPT in Settings to update your usage"
+    }
+
+    @concurrent
     func fetch() async throws -> ProviderSnapshot {
+        do {
+            return try await requiredSnapshot()
+        } catch UsageProviderError.needsAuth where authFileURL != nil {
+            if let authFileURL, FileManager.default.fileExists(atPath: authFileURL.path),
+               let renewal, await renewal.renew()
+            {
+                try Task.checkCancellation()
+                return try await requiredSnapshot()
+            }
+            throw UsageProviderError.needsAuth(authMessage)
+        }
+    }
+
+    private func requiredSnapshot() async throws -> ProviderSnapshot {
         guard let live = try await liveSnapshot() else {
-            throw UsageProviderError.needsAuth("Sign in to ChatGPT to read your usage")
+            throw UsageProviderError.needsAuth(authMessage)
         }
         return live
     }
@@ -21,16 +43,24 @@ nonisolated struct CodexLocalProvider: UsageProvider {
             "Authorization": "Bearer \(token)",
             "Accept": "application/json",
         ]
-        if let accountID = authAccountID(in: blob) {
+        let accountID = authAccountID(in: blob)
+        if let accountID {
             headers["chatgpt-account-id"] = accountID
         }
         let data = try await ProviderHTTP.get(
             url: Self.usageURL,
             headers: headers,
-            authFailed: "Sign in to ChatGPT to read your usage"
+            authFailed: authMessage
         )
         let usageObject = try ProviderJSON.object(data)
         var result = try snapshot(from: usageObject)
+        let tokens = (try? ProviderJSON.object(blob))?["tokens"] as? [String: Any]
+        let access = AccountIdentity.jwtClaims(token)
+        let identity = AccountIdentity.jwtClaims(tokens?["id_token"] as? String)
+        let profile = access?["https://api.openai.com/profile"] as? [String: Any]
+        result.account = AccountIdentity.text(profile?["email"]) ?? AccountIdentity.text(identity?["email"])
+        let subject = accountID ?? AccountIdentity.text(access?["sub"]) ?? AccountIdentity.text(identity?["sub"])
+        result.accountBinding = subject.map { AccountIdentity.digest("codex:\($0)") }
         if shouldFetchResetCreditDetails(in: usageObject) {
             var creditHeaders = headers
             creditHeaders["originator"] = "Codex Desktop"
@@ -39,7 +69,7 @@ nonisolated struct CodexLocalProvider: UsageProvider {
                 let creditsData = try await ProviderHTTP.get(
                     url: Self.resetCreditsURL,
                     headers: creditHeaders,
-                    authFailed: "Sign in to ChatGPT to read your usage"
+                    authFailed: authMessage
                 )
                 if let detailed = parseResetCredits(from: try ProviderJSON.object(creditsData)) {
                     result.resetCredits = detailed
@@ -59,11 +89,13 @@ nonisolated struct CodexLocalProvider: UsageProvider {
     }
 
     func authBlob() throws -> Data? {
-        if let data = authFileData() { return data }
+        let data = authFileData()
+        if authFileURL != nil || data != nil { return data }
         return try Keychain.data(service: "Codex Auth", dataProtection: false)
     }
 
     func authFileData() -> Data? {
+        if let authFileURL { return AccountPaths.readOwnedFile(authFileURL) }
         let url = URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(".codex/auth.json")
         return try? Data(contentsOf: url)
@@ -273,5 +305,37 @@ nonisolated struct CodexLocalProvider: UsageProvider {
                 "\(minutes / 60) hour limit"
             }
         }
+    }
+}
+
+
+nonisolated final class CodexCLIRenewal: @unchecked Sendable {
+    private let directory: URL
+    private let lock = NSLock()
+    private var lastAttempt: Date?
+
+    init(directory: URL) {
+        self.directory = directory
+    }
+
+    func renew() async -> Bool {
+        #if AGENTNOTCH_DEMO
+        return false
+        #else
+        let now = Date()
+        let allowed = lock.withLock {
+            if let lastAttempt, now.timeIntervalSince(lastAttempt) < 600 { return false }
+            lastAttempt = now
+            return true
+        }
+        guard allowed,
+            let exe = VendorAccountLoginRunner.executable(in: VendorAccountLoginRunner.codexCandidates)
+        else { return false }
+        guard (try? VendorAccountLoginRunner.configureCodex(directory)) != nil else { return false }
+        var env = VendorAccountLoginRunner.basicEnvironment
+        env["CODEX_HOME"] = directory.path
+        try? await AccountCLI.run(exe, ["debug", "models"], in: directory, env: env, timeout: .seconds(30))
+        return !Task.isCancelled
+        #endif
     }
 }
