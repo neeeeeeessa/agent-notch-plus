@@ -11,6 +11,8 @@ final class UsageStore {
 
     /// Regular polling cadence. Providers are cheap local reads plus one small HTTPS call.
     static let refreshInterval: TimeInterval = 60
+    /// Leave room between successful Claude polls instead of triggering a 429 every other minute.
+    static let claudeRefreshInterval: TimeInterval = 120
 
     /// Anthropic returns 429 when usage is polled again within about two minutes.
     static let rateLimitDefaultCooldown: TimeInterval = 120
@@ -37,6 +39,8 @@ final class UsageStore {
     private var requestGeneration: [ProviderID: UInt] = [:]
     /// Requests at or after this instant are allowed again. A 429 must not be retried immediately.
     private var cooldownUntil: [ProviderID: Date] = [:]
+    /// Consecutive 429s increase the wait even when the server keeps returning a short Retry-After.
+    private var rateLimitDelay: [ProviderID: TimeInterval] = [:]
     /// Account key the cooldown was recorded for. A missing or nil entry cannot confirm the cooldown.
     private var cooldownBinding: [ProviderID: String?] = [:]
     private var timer: Timer?
@@ -122,6 +126,12 @@ final class UsageStore {
 
     func refreshAll(manual: Bool = false) {
         for id in providers.keys where isEnabled(id) {
+            if !manual, id == .claude,
+                case .ready(let snapshot, false) = statuses[id],
+                now().timeIntervalSince(snapshot.fetchedAt) < Self.claudeRefreshInterval
+            {
+                continue
+            }
             refresh(id, manual: manual)
         }
     }
@@ -149,6 +159,7 @@ final class UsageStore {
             if cooldownIsUnconfirmed {
                 statuses[id] = .failed(Self.unconfirmedAccountStatus)
                 cooldownUntil[id] = nil
+                rateLimitDelay[id] = nil
                 cooldownBinding.removeValue(forKey: id)
             } else {
                 // The poll is suppressed, but a reading past the grace window still has to dim.
@@ -200,6 +211,7 @@ final class UsageStore {
         inFlight[id] = nil
         refreshing.remove(id)
         cooldownUntil[id] = nil
+        rateLimitDelay[id] = nil
         cooldownBinding.removeValue(forKey: id)
         statuses[id] = .failed(Self.disconnectedStatus)
         latestLimitEvents.removeAll { $0.provider == id }
@@ -217,6 +229,7 @@ final class UsageStore {
         switch outcome {
         case .success(let snapshot):
             cooldownUntil[id] = nil
+            rateLimitDelay[id] = nil
             cooldownBinding.removeValue(forKey: id)
             // An in-flight success can land after the signed-in account changed. Do not publish it.
             if case .key(let k) = providers[id]?.currentAccountBinding(),
@@ -266,7 +279,9 @@ final class UsageStore {
             case UsageProviderError.rateLimited(let retryAfter):
                 let current = now()
                 let requested = retryAfter ?? Self.rateLimitDefaultCooldown
-                let delay = min(max(requested, Self.rateLimitMinCooldown), Self.rateLimitMaxCooldown)
+                let backoff = rateLimitDelay[id].map { $0 * 2 } ?? Self.rateLimitMinCooldown
+                let delay = min(max(requested, backoff), Self.rateLimitMaxCooldown)
+                rateLimitDelay[id] = delay
                 cooldownUntil[id] = current.addingTimeInterval(delay)
                 switch binding {
                 case .key(let k):
