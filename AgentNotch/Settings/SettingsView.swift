@@ -49,6 +49,16 @@ struct SettingsView: View {
     #if !AGENTNOTCH_DEMO
     @State private var usageAccessError: String?
     @State private var grantCoordinator = UsageAccessGrantCoordinator()
+    @State private var antigravitySignIn = AntigravitySignIn()
+    @State private var showingAntigravitySignIn = false
+    @State private var antigravityAccountName = ""
+    @State private var antigravityAuthorizationCode = ""
+    @State private var renamingAntigravityKey: String?
+    @State private var antigravityRename = ""
+    @State private var antigravityRenameError = false
+    @FocusState private var antigravityNameFocused: Bool
+    @State private var removingAntigravityKey: String?
+    @State private var antigravityRemovalError: String?
     #endif
 
     private static let width: CGFloat = 460
@@ -68,9 +78,37 @@ struct SettingsView: View {
             .padding(.bottom, 20)
         }
         .frame(width: Self.width)
+        #if !AGENTNOTCH_DEMO
+        .sheet(isPresented: $showingAntigravitySignIn, onDismiss: {
+            antigravitySignIn.cancel()
+            antigravityAuthorizationCode = ""
+        }) { antigravitySignInSheet }
+        .alert("Remove this account?", isPresented: Binding(
+            get: { removingAntigravityKey != nil },
+            set: { if !$0 { removingAntigravityKey = nil } }
+        ), presenting: removingAntigravityKey) { key in
+            Button("Remove", role: .destructive) {
+                removingAntigravityKey = nil
+                Task {
+                    do { try await store.removeSignedInAntigravityAccount(key) }
+                    catch { antigravityRemovalError = "Could not remove this account. Try again." }
+                }
+            }
+            Button("Cancel", role: .cancel) { removingAntigravityKey = nil }
+        } message: { _ in
+            Text("Its sign-in and saved reading will be removed from Notch. You can sign in again later. Other apps are unaffected.")
+        }
+        .onChange(of: preferences.usageAccessProviders) { _, providers in
+            if !providers.contains(.antigravity) {
+                antigravitySignIn.cancel()
+                showingAntigravitySignIn = false
+            }
+        }
+        #endif
         .background(Color(nsColor: .windowBackgroundColor))
         #if !AGENTNOTCH_DEMO
         .onDisappear {
+            antigravitySignIn.cancel()
             for id in ProviderID.allCases where grantCoordinator.approving.contains(id) {
                 Keychain.clearApprovedSession(provider: id)
                 grantCoordinator.cancel(id)
@@ -97,7 +135,7 @@ struct SettingsView: View {
     }
 
     private var assistants: some View {
-        Section("Assistants") {
+        Section("Accounts") {
             VStack(spacing: 8) {
                 ForEach(ProviderID.allCases) { id in
                     #if AGENTNOTCH_DEMO
@@ -110,57 +148,27 @@ struct SettingsView: View {
                         )
                     )
                     #else
-                    AccountRow(
+                    ProviderAccountsCard(
                         id: id,
-                        status: store.status(for: id),
                         isEnabled: Binding(
                             get: { preferences.usageAccessProviders.contains(id) },
-                            set: { allowed in
-                                if !allowed {
-                                    grantCoordinator.cancel(id)
-                                    Keychain.clearApprovedSession(provider: id)
-                                    preferences.setUsageAccess(id, allowed: false)
-                                    store.setEnabledProviders(preferences.usageAccessProviders)
-                                    usageAccessError = nil
-                                    return
-                                }
-                                guard let generation = grantCoordinator.begin(id) else { return }
-                                let providerID = id
-                                Task { @MainActor in
-                                    let outcome = await Task.detached { () -> Result<Void, Error> in
-                                        do {
-                                            try UsageAccessGrant.perform(providerID)
-                                            return .success(())
-                                        } catch {
-                                            return .failure(error)
-                                        }
-                                    }.value
-                                    guard grantCoordinator.complete(providerID, generation: generation) else {
-                                        return
-                                    }
-                                    switch outcome {
-                                    case .success:
-                                        preferences.setUsageAccess(providerID, allowed: true)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = nil
-                                    case .failure(let error):
-                                        if Keychain.isOverlappingGrant(error) { return }
-                                        preferences.setUsageAccess(providerID, allowed: false)
-                                        store.setEnabledProviders(preferences.usageAccessProviders)
-                                        usageAccessError = (error as? UsageProviderError)?.message
-                                            ?? "macOS did not allow reading the existing sign-in."
-                                    }
-                                }
-                            }
+                            set: { setUsageAccess(id, allowed: $0) }
                         ),
-                        grantsUsageAccess: true,
                         isApproving: grantCoordinator.approving.contains(id)
-                    )
+                    ) {
+                        if id == .antigravity {
+                            antigravityAccounts
+                        } else {
+                            LinkedProviderAccount(id: id, status: store.status(for: id),
+                                                  isRefreshing: store.refreshing.contains(id),
+                                                  refresh: { store.refresh(id, manual: true) })
+                        }
+                    }
                     #endif
                 }
             }
             #if !AGENTNOTCH_DEMO
-            Text("Turn on an assistant to read its usage and show its circle in the notch. Your choices are remembered. macOS may ask the first time a Keychain item is read.")
+            Text("Usage access shows a provider in the notch. macOS may ask to read its saved sign-in.")
                 .settingsDetail()
             if let usageAccessError {
                 Text(usageAccessError)
@@ -171,6 +179,162 @@ struct SettingsView: View {
             #endif
         }
     }
+
+    #if !AGENTNOTCH_DEMO
+    private func setUsageAccess(_ id: ProviderID, allowed: Bool) {
+        if !allowed {
+            grantCoordinator.cancel(id)
+            Keychain.clearApprovedSession(provider: id)
+            preferences.setUsageAccess(id, allowed: false)
+            store.setEnabledProviders(preferences.usageAccessProviders)
+            usageAccessError = nil
+            return
+        }
+        guard let generation = grantCoordinator.begin(id) else { return }
+        Task { @MainActor in
+            let outcome = await Task.detached { () -> Result<Void, Error> in
+                do {
+                    try UsageAccessGrant.perform(id)
+                    return .success(())
+                } catch { return .failure(error) }
+            }.value
+            guard grantCoordinator.complete(id, generation: generation) else { return }
+            switch outcome {
+            case .success:
+                preferences.setUsageAccess(id, allowed: true)
+                store.setEnabledProviders(preferences.usageAccessProviders)
+                usageAccessError = nil
+            case .failure(let error):
+                if Keychain.isOverlappingGrant(error) { return }
+                preferences.setUsageAccess(id, allowed: false)
+                store.setEnabledProviders(preferences.usageAccessProviders)
+                usageAccessError = (error as? UsageProviderError)?.message
+                    ?? "macOS did not allow reading the existing sign-in."
+            }
+        }
+    }
+
+    private var antigravityAccounts: some View {
+        let accounts = store.antigravityAccounts.accounts.filter { !$0.removed }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(accounts.count == 1 ? "1 account" : "\(accounts.count) accounts")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    antigravityAccountName = ""
+                    antigravityAuthorizationCode = ""
+                    showingAntigravitySignIn = true
+                } label: {
+                    Label("Add account", systemImage: "plus")
+                }
+                .controlSize(.small)
+                .disabled(store.removingAntigravityAccount || store.antigravityAccounts.accounts.count >= 16)
+            }
+            if !accounts.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(accounts) { account in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 12) {
+                                if renamingAntigravityKey == account.id {
+                                    TextField("Account name", text: $antigravityRename)
+                                        .textFieldStyle(.roundedBorder)
+                                        .focused($antigravityNameFocused)
+                                        .onAppear { antigravityNameFocused = true }
+                                        .onSubmit { saveAntigravityName(account.id) }
+                                        .onExitCommand { renamingAntigravityKey = nil }
+                                    Button("Cancel") { renamingAntigravityKey = nil }
+                                        .buttonStyle(.borderless)
+                                    Button("Done") { saveAntigravityName(account.id) }
+                                        .controlSize(.small)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(verbatim: account.displayName)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1).truncationMode(.middle)
+                                            .help(account.displayName)
+                                        if let date = account.status.snapshot?.fetchedAt {
+                                            Text("Updated \(date, format: .relative(presentation: .named))")
+                                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                                        } else {
+                                            Text("Waiting for usage")
+                                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    Toggle("Show \(account.displayName) in notch", isOn: Binding(
+                                        get: { !account.hidden },
+                                        set: { store.antigravityAccounts.setHidden(account.id, !$0) }
+                                    ))
+                                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                                    .help("Show in Antigravity overview")
+                                    Menu {
+                                        Button("Rename…") {
+                                            renamingAntigravityKey = account.id
+                                            antigravityRename = account.displayName
+                                            antigravityRenameError = false
+                                        }
+                                        Divider()
+                                        Button("Remove account…", role: .destructive) {
+                                            if AntigravityCLI.profileID(account.id) != nil { removingAntigravityKey = account.id }
+                                            else { store.removeAccount(account.id) }
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .frame(width: 20, height: 24)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                                    .fixedSize()
+                                    .accessibilityLabel("Actions for \(account.displayName)")
+                                    .disabled(store.removingAntigravityAccount)
+                                }
+                            }
+                            .frame(minHeight: 34)
+                            if renamingAntigravityKey == account.id, antigravityRenameError {
+                                Text("Use a shorter name without line breaks.").settingsDetail()
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        if account.id != accounts.last?.id {
+                            Divider()
+                        }
+                    }
+                }
+            }
+            HStack(alignment: .firstTextBaseline) {
+                Text(accounts.isEmpty ? "Sign in to add an account." : "Switch accounts in the usage card.")
+                    .settingsDetail()
+                Spacer(minLength: 8)
+                Button(store.refreshing.contains(.antigravity) ? "Finding…" : "Find accounts") {
+                    store.findAntigravityAccounts()
+                }
+                .buttonStyle(.link).font(.system(size: 11))
+                .disabled(!store.canFindAntigravityAccounts)
+                .help("Find accounts in running Antigravity services")
+            }
+            if let error = antigravityRemovalError { Text(error).settingsDetail() }
+            if let count = store.antigravityDiscoveryCount, count == 0 {
+                Text("No readable accounts found.").settingsDetail()
+            }
+        }
+    }
+
+    private func saveAntigravityName(_ key: String) {
+        if store.antigravityAccounts.rename(key, to: antigravityRename) { renamingAntigravityKey = nil }
+        else { antigravityRenameError = true }
+    }
+
+    private var antigravitySignInSheet: some View {
+        AntigravityAccountSignInView(signIn: antigravitySignIn, name: $antigravityAccountName,
+                                    code: $antigravityAuthorizationCode, onSuccess: { profile in
+            let added = store.addedAntigravityAccount(profile)
+            if added { showingAntigravitySignIn = false }
+            return added
+        }, cancel: { showingAntigravitySignIn = false })
+    }
+    #endif
 
     private var placement: some View {
         Section("Where the notch appears") {
@@ -547,3 +711,41 @@ struct AccountRow: View {
         }
     }
 }
+
+#if !AGENTNOTCH_DEMO
+struct AntigravityAccountSignInView: View {
+    @Bindable var signIn: AntigravitySignIn
+    @Binding var name: String
+    @Binding var code: String
+    var onSuccess: (AntigravityCLIProfile) -> Bool
+    var cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Add Antigravity account").font(.headline)
+            Text("Sign in with Google, then paste the code or URL Google gives you. No model session is needed.")
+            if !signIn.busy {
+                TextField("Account name (optional)", text: $name)
+                Button("Sign in with Google") { signIn.start(name: name, onSuccess: onSuccess) }
+            } else if signIn.codeSubmitted {
+                ProgressView("Completing sign-in…")
+            } else if let url = signIn.authorizationURL {
+                Link("Open Google sign-in", destination: url)
+                SecureField("Authorization code or returned URL", text: $code)
+                Button("Finish sign-in") {
+                    signIn.submit(code)
+                    code = ""
+                }
+                .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                ProgressView("Preparing sign-in…")
+            }
+            if let error = signIn.error { Text(error).foregroundStyle(.secondary) }
+            Button("Cancel", role: .cancel, action: cancel)
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(24)
+        .frame(width: 440)
+    }
+}
+#endif
