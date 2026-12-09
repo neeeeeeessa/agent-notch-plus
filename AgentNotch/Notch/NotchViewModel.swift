@@ -19,8 +19,10 @@ final class NotchViewModel {
             peekBlinkAt = Date().timeIntervalSinceReferenceDate + 0.21
         }
     }
+    private(set) var hoveredSource: NotchSource?
     private(set) var hoveredProvider: ProviderID? {
-        didSet { Self.log.debug("hovered=\(self.hoveredProvider?.rawValue ?? "none")") }
+        get { hoveredSource?.provider }
+        set { hoveredSource = newValue.map { id in cells.first { $0.provider == id } ?? .provider(id) } }
     }
     private(set) var isOrbHovered = false {
         didSet { Self.log.debug("orbHovered=\(self.isOrbHovered)") }
@@ -50,15 +52,51 @@ final class NotchViewModel {
     /// True while a limit notification owns expand/hover, so the pointer cannot collapse it.
     private(set) var isNotifying = false
     /// Temporary readings used while a preview or live notification is on screen.
+    private var previewSource: NotchSource?
     private var previewStatuses: [ProviderID: ProviderStatus] = [:]
 
     /// The loudest mood any visible provider justifies. Peek reacts to nothing else.
     var mood: PeekMood {
-        providers.map { PeekMood(status: status(for: $0)) }.max() ?? .idle
+        cells.map { PeekMood(status: status(for: $0)) }.max() ?? .idle
     }
 
     func status(for id: ProviderID) -> ProviderStatus {
-        previewStatuses[id] ?? store.status(for: id)
+        if let preview = previewStatuses[id] { return preview }
+        if id == .antigravity, !store.antigravityAccounts.accounts.isEmpty {
+            return antigravityOverviewAccounts.first { $0.id == selectedAntigravityAccountKey }?.status ?? .waiting
+        }
+        return store.status(for: id)
+    }
+
+    func status(for source: NotchSource) -> ProviderStatus {
+        if source == previewSource, let preview = previewStatuses[source.provider] { return preview }
+        if let key = source.accountKey { return store.antigravityAccounts.status(for: key) }
+        return status(for: source.provider)
+    }
+
+    func spins(for source: NotchSource) -> Int {
+        spinTurns[source.provider] ?? 0
+    }
+
+    var antigravityOverviewAccounts: [AntigravityAccounts.Account] {
+        previewStatuses[.antigravity] == nil ? store.antigravityAccounts.visible : []
+    }
+
+    var selectedAntigravityAccountKey: String? {
+        get {
+            if isNotifying, let key = previewSource?.accountKey,
+               antigravityOverviewAccounts.contains(where: { $0.id == key }) { return key }
+            return store.antigravityAccounts.selected?.id
+        }
+        set {
+            guard let newValue else { return }
+            cancelNotification(restore: false)
+            store.antigravityAccounts.select(newValue)
+        }
+    }
+
+    func refreshAntigravityAccount(_ key: String) {
+        store.refreshAccount(key)
     }
 
     func isAwaitingOwnerTool(_ id: ProviderID) -> Bool {
@@ -75,7 +113,7 @@ final class NotchViewModel {
     private var demoWork: Task<Void, Never>?
     private var notificationWork: Task<Void, Never>?
     private var notificationQueue: [LimitEvent] = []
-    private var notificationRestore: (expanded: Bool, hover: ProviderID?, orb: Bool)?
+    private var notificationRestore: (expanded: Bool, hover: NotchSource?, orb: Bool)?
 
     private static let notificationHold: Duration = .milliseconds(3400)
     private static let notificationExpandDelay: Duration = .milliseconds(300)
@@ -179,19 +217,22 @@ final class NotchViewModel {
     }
 
     var providers: [ProviderID] { preferences.visibleProviders }
+    var cells: [NotchSource] {
+        providers.map { .provider($0) }
+    }
     var edge: NotchEdge { preferences.notchEdge }
 
     var layout: NotchLayout {
-        NotchLayout(edge: edge, cells: providers.count, isExpanded: isExpanded, tooltipHeight: tooltipHeight)
+        NotchLayout(edge: edge, cells: cells.count, isExpanded: isExpanded, tooltipHeight: tooltipHeight)
     }
 
     /// Size depends only on edge and cell count, so the panel is not resized while expanding.
     var panelSize: CGSize {
-        NotchLayout(edge: edge, cells: providers.count, isExpanded: true, tooltipHeight: 0).panelSize
+        NotchLayout(edge: edge, cells: cells.count, isExpanded: true, tooltipHeight: 0).panelSize
     }
 
     var hoveredIndex: Int? {
-        hoveredProvider.flatMap { providers.firstIndex(of: $0) }
+        hoveredSource.flatMap { cells.firstIndex(of: $0) }
     }
 
     // MARK: Interaction
@@ -204,8 +245,8 @@ final class NotchViewModel {
 
         let inShape = point.map { layout.shapeRect.insetBy(dx: -4, dy: -4).contains($0) } ?? false
         let inTooltip = point.flatMap { p in hoveredIndex.map { layout.tooltipHotRect(for: $0).contains(p) } } ?? false
-        let inOrb = point.map { isExpanded && !providers.isEmpty && layout.orbHotRect(orbShown: isOrbHovered).contains($0) } ?? false
-        let inHead = point.map { isExpanded && !providers.isEmpty && layout.headRect.contains($0) } ?? false
+        let inOrb = point.map { isExpanded && !cells.isEmpty && layout.orbHotRect(orbShown: isOrbHovered).contains($0) } ?? false
+        let inHead = point.map { isExpanded && !cells.isEmpty && layout.headRect.contains($0) } ?? false
         let interacting = visibility != .hidden && (inShape || inTooltip || inOrb || inHead)
         if isPeekInteracting != interacting { isPeekInteracting = interacting }
 
@@ -234,12 +275,12 @@ final class NotchViewModel {
         if inOrb != isOrbHovered { isOrbHovered = inOrb }
 
         let cellHit = point.flatMap { p in
-            providers.indices.first { layout.cellRect($0).contains(p) }.map { providers[$0] }
+            cells.indices.first { layout.cellRect($0).contains(p) }.map { cells[$0] }
         }
         if let cellHit {
             unhoverWork?.cancel()
             unhoverWork = nil
-            if hoveredProvider != cellHit { hoveredProvider = cellHit }
+            if hoveredSource != cellHit { hoveredSource = cellHit }
         } else if inTooltip {
             unhoverWork?.cancel()
             unhoverWork = nil
@@ -267,10 +308,15 @@ final class NotchViewModel {
     }
 
     func cellClicked(_ id: ProviderID) {
-        guard providers.contains(id) else { return }
-        spinTurns[id, default: 0] += 1
+        guard let source = cells.first(where: { $0.provider == id }) else { return }
+        cellClicked(source)
+    }
+
+    func cellClicked(_ source: NotchSource) {
+        guard cells.contains(source) else { return }
         refreshRollStart = Date().timeIntervalSinceReferenceDate
-        store.refresh(id, manual: true)
+        spinTurns[source.provider, default: 0] += 1
+        store.refresh(source.provider, manual: true)
     }
 
     func orbClicked() {
@@ -351,11 +397,13 @@ final class NotchViewModel {
 
     /// Hold Option on the status item menu to fire these, or post `previewLimit`.
     func previewLimitNotification(_ kind: LimitEvent.Kind) {
-        guard preferences.notchVisibility != .hidden, let id = providers.first else { return }
+        guard preferences.notchVisibility != .hidden, let source = cells.first else { return }
+        let id = source.provider
         cancelNotification(restore: false)
         installPreview(kind, for: id)
+        previewSource = source
         handleLimitEvents(
-            [LimitEvent(provider: id, windowID: "debug", kind: kind)], replaceQueue: true)
+            [LimitEvent(provider: id, windowID: "debug", kind: kind, accountKey: source.accountKey)], replaceQueue: true)
     }
 
     func handleLimitEvents(_ events: [LimitEvent]) {
@@ -364,14 +412,17 @@ final class NotchViewModel {
 
     private func handleLimitEvents(_ events: [LimitEvent], replaceQueue: Bool) {
         guard preferences.notchVisibility != .hidden else { return }
-        let incoming = events.filter { providers.contains($0.provider) }
+        let incoming = events.filter { event in
+            cells.contains(.provider(event.provider)) &&
+                (event.accountKey == nil || antigravityOverviewAccounts.contains { $0.id == event.accountKey })
+        }
         guard !incoming.isEmpty else { return }
         if replaceQueue {
             notificationQueue = incoming
         } else {
             for event in incoming
             where !notificationQueue.contains(where: {
-                $0.provider == event.provider && $0.kind == event.kind
+                $0.source == event.source && $0.kind == event.kind
             }) {
                 notificationQueue.append(event)
             }
@@ -388,7 +439,7 @@ final class NotchViewModel {
         }
         notificationQueue.removeFirst()
         if !isNotifying {
-            notificationRestore = (isExpanded, hoveredProvider, isOrbHovered)
+            notificationRestore = (isExpanded, hoveredSource, isOrbHovered)
         }
         isNotifying = true
         clearBeat()
@@ -403,7 +454,8 @@ final class NotchViewModel {
 
         let wasCollapsed = !isExpanded
         isExpanded = true
-        hoveredProvider = event.provider
+        previewSource = event.source
+        hoveredSource = .provider(event.provider)
         isOrbHovered = false
         // A reset plays the authored clip, and the notch stays open until it ends. Exhausted keeps
         // the computed cue; so does a reset if the clip is missing from the bundle.
@@ -448,9 +500,10 @@ final class NotchViewModel {
         isNotifying = false
         clearBeat()
         previewStatuses.removeAll()
+        previewSource = nil
         if let restore = notificationRestore {
             isExpanded = restore.expanded
-            hoveredProvider = restore.hover
+            hoveredSource = restore.hover
             isOrbHovered = restore.orb
         }
         notificationRestore = nil
@@ -467,6 +520,7 @@ final class NotchViewModel {
         notificationWork = nil
         notificationQueue.removeAll()
         previewStatuses.removeAll()
+        previewSource = nil
         if restore {
             endNotification()
         } else {

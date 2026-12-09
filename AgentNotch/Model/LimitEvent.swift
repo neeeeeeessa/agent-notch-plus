@@ -11,6 +11,11 @@ nonisolated struct LimitEvent: Equatable, Sendable {
     var provider: ProviderID
     var windowID: String
     var kind: Kind
+    var accountKey: String? = nil
+
+    var source: NotchSource {
+        accountKey.map(NotchSource.antigravityAccount) ?? .provider(provider)
+    }
 
     /// Diff two readings of the same provider.
     /// No previous reading means no event: opening the app on an already-exhausted window is not a transition.

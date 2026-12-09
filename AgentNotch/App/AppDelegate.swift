@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ClaudeOAuthProvider(),
                 CodexLocalProvider(),
                 GrokBuildProvider(),
-                AntigravityProvider(),
+                AntigravityProvider(includeSignedInAccounts: true),
             ],
             enabledProviders: preferences.usageAccessProviders,
             savedReadings: .standard

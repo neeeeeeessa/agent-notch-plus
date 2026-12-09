@@ -5,8 +5,10 @@ import OSLog
 import Security
 import Synchronization
 
-nonisolated struct AntigravityProvider: UsageProvider {
+nonisolated struct AntigravityProvider: AntigravityAccountProvider {
     let id = ProviderID.antigravity
+
+    var includeSignedInAccounts = false
 
     var discovery = AntigravityDiscovery()
     var transport: @Sendable (AntigravityEndpoint, AntigravityEndpoint.Method) async throws -> Data = {
@@ -123,6 +125,91 @@ nonisolated struct AntigravityProvider: UsageProvider {
             try Task.checkCancellation()
         }
         return enriched
+    }
+
+    /// Reads only already trusted local sessions. Fast accounts publish while slower sessions finish.
+    @concurrent
+    func fetchAccounts(matching key: String?, receive: @escaping @Sendable (ProviderSnapshot) async -> Void) async throws {
+        try Task.checkCancellation()
+        async let signedIn: Void = readSignedInAccounts(matching: key, receive: receive)
+        if AntigravityCLI.profileID(key) != nil { await signedIn; try Task.checkCancellation(); return }
+        let hubs = discovery.hubs()
+        var routes: [AccountRoute] = []
+        var seen = Set<AntigravityEndpoint>()
+        var hubPorts = Set<Int>()
+        for hub in hubs {
+            if let endpoint = hub.https { hubPorts.insert(endpoint.port) }
+            if let endpoint = hub.http { hubPorts.insert(endpoint.port) }
+            if let endpoint = hub.https ?? hub.http, seen.insert(endpoint).inserted {
+                routes.append(AccountRoute(https: hub.https, http: hub.http, verifiedTLS: true))
+            }
+        }
+        let shouldScan = discoveryCache.lastMiss.withLock { miss in
+            miss.map { now() - $0 >= .seconds(120) } ?? true
+        }
+        if shouldScan || !hubs.isEmpty || appIsRunning(), let endpoints = discovery.processEndpoints() {
+            if endpoints.isEmpty && hubs.isEmpty { discoveryCache.lastMiss.withLock { $0 = now() } }
+            for endpoint in endpoints where !hubPorts.contains(endpoint.port) && seen.insert(endpoint).inserted {
+                routes.append(AccountRoute(https: endpoint.plainHTTP ? nil : endpoint,
+                                           http: endpoint.plainHTTP ? endpoint : nil, verifiedTLS: false))
+            }
+        }
+        if !routes.isEmpty { resetDiscoveryBackoff() }
+        var delivered = Set<String>()
+        await withTaskGroup(of: ProviderSnapshot?.self) { group in
+            var pending = routes.prefix(32).makeIterator()
+            for _ in 0..<4 {
+                if let route = pending.next() { group.addTask { await accountReading(route, matching: key) } }
+            }
+            while let snapshot = await group.next() {
+                if !Task.isCancelled, let snapshot, let binding = snapshot.accountBinding,
+                   delivered.insert(binding).inserted {
+                    await receive(snapshot)
+                }
+                if !Task.isCancelled, let route = pending.next() {
+                    group.addTask { await accountReading(route, matching: key) }
+                }
+            }
+        }
+        await signedIn
+        try Task.checkCancellation()
+    }
+
+    private func readSignedInAccounts(matching key: String?, receive: @escaping @Sendable (ProviderSnapshot) async -> Void) async {
+        guard includeSignedInAccounts else { return }
+        await AntigravityCLI.readings(matching: key, receive: receive)
+    }
+
+    private struct AccountRoute: Sendable {
+        let https: AntigravityEndpoint?
+        let http: AntigravityEndpoint?
+        let verifiedTLS: Bool
+    }
+
+    private func accountReading(_ route: AccountRoute, matching key: String?) async -> ProviderSnapshot? {
+        if let endpoint = route.https {
+            do { return try await boundReading(endpoint, matching: key) }
+            catch let error as URLError {
+                guard Self.permitsHTTPFallback(error.code, verifiedTLS: route.verifiedTLS) else { return nil }
+                if route.http == nil, !route.verifiedTLS {
+                    return try? await boundReading(AntigravityEndpoint(port: endpoint.port, token: endpoint.token, plainHTTP: true), matching: key)
+                }
+            } catch { return nil }
+        }
+        guard !Task.isCancelled, let endpoint = route.http else { return nil }
+        return try? await boundReading(endpoint, matching: key)
+    }
+
+    private func boundReading(_ endpoint: AntigravityEndpoint, matching key: String?) async throws -> ProviderSnapshot? {
+        try Task.checkCancellation()
+        let before = try AntigravityQuota.identity(await transport(endpoint, .status))
+        guard AntigravityCLI.profileID(before.binding) == nil,
+              let binding = AntigravityAccounts.key(before.binding), key == nil || key == binding else { return nil }
+        let snapshot = try await read(endpoint)
+        try Task.checkCancellation()
+        guard AntigravityAccounts.key(snapshot.accountBinding) == binding,
+              AntigravityAccounts.key(snapshot.account) == binding else { return nil }
+        return snapshot
     }
 
     private static func permitsHTTPFallback(_ code: URLError.Code, verifiedTLS: Bool) -> Bool {
@@ -303,7 +390,7 @@ nonisolated struct AntigravityDiscovery {
     }
 
     private static let appRoot = URL(fileURLWithPath: "/Applications/Antigravity.app/Contents", isDirectory: true)
-    private static let googleCLIRequirement =
+    static let googleCLIRequirement =
         #"identifier "cli" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "EQHXZ8M8AV""#
     static let defaultSignedExecutables: [URL] = {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)

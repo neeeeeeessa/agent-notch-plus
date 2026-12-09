@@ -16,7 +16,7 @@ struct NotchRootView: View {
         ZStack(alignment: .topLeading) {
             notchBody(layout)
             pillEyes(layout)
-            if model.providers.isEmpty {
+            if model.cells.isEmpty {
                 if model.isExpanded { chooseAssistants(layout) }
             } else {
                 cells(layout)
@@ -70,12 +70,12 @@ struct NotchRootView: View {
     }
 
     private func cells(_ layout: NotchLayout) -> some View {
-        ForEach(Array(model.providers.enumerated()), id: \.element) { index, id in
+        ForEach(Array(model.cells.enumerated()), id: \.element) { index, id in
             let rect = layout.cellRect(index)
             ProviderCell(
-                id: id,
+                id: id.provider,
                 status: model.status(for: id),
-                spinTurns: model.spinTurns[id] ?? 0
+                spinTurns: model.spins(for: id)
             )
             .frame(width: rect.width, height: rect.height)
             // Bound the click target to the cell frame before position expands layout across the panel.
@@ -132,14 +132,18 @@ struct NotchRootView: View {
 
     @ViewBuilder
     private func tooltip(_ layout: NotchLayout) -> some View {
-        if model.isExpanded, let id = model.hoveredProvider, let index = model.hoveredIndex {
+        if model.isExpanded, let id = model.hoveredSource, let index = model.hoveredIndex {
             let rect = tooltipRect(layout, index: index)
             TooltipCard(
-                id: id,
+                id: id.provider,
                 status: model.status(for: id),
                 direction: layout.tooltipDirection,
                 tailCenter: layout.isStacked ? layout.ringCenter(index).y - rect.minY : layout.tooltipTailCenter(for: index),
-                awaitingOwnerTool: model.isAwaitingOwnerTool(id)
+                awaitingOwnerTool: id.provider != .antigravity && model.isAwaitingOwnerTool(id.provider),
+                accounts: id.provider == .antigravity ? model.antigravityOverviewAccounts : [],
+                selectedAccountKey: Binding(get: { model.selectedAntigravityAccountKey },
+                                            set: { model.selectedAntigravityAccountKey = $0 }),
+                refreshAccount: model.refreshAntigravityAccount
             )
             .frame(width: rect.width)
             .onGeometryChange(for: CGFloat.self) {
