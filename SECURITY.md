@@ -41,6 +41,12 @@ Demo mode ignores the allow-list and shows sample providers. It returns before K
 - Sparkle starts only in Release builds, which are the signed and notarized downloads. It reads `https://neeeeeeessa.github.io/agent-notch-plus/appcast.xml` and installs an update only when its EdDSA signature matches the public key in `Config/Info.plist`. Debug and `AGENTNOTCH_DEMO` builds never start Sparkle, and their update menu items stay disabled.
 - Login-item controls are hidden, so this build does not offer launch-at-login registration. Placement and presence controls remain.
 
+## Approved Keychain account identity
+
+An explicit successful Settings grant records the selected Keychain account identity in `keychainApprovedAccount.v1.<service>`. This is bounded, non-secret metadata; it never includes access or refresh tokens, credential bytes, or Keychain persistent references. Subsequent processes use this identity to narrow the already-approved service read and the existing Apple-tool fallback to that account, instead of guessing when the service has multiple account identities. A missing selected account requires an explicit reconnection; another account is not silently selected.
+
+The metadata and sanitized RAM session publish under the same grant-generation lock. Failed, denied or stale grants cannot replace that selection. The existing allow-list, remembered refusal, unlocked-Keychain check and service validation still apply. The application does not modify Keychain items or access-control lists. Existing installations with no saved identity retain the earlier ambiguity rejection until a successful explicit grant.
+
 ## Residual risk
 
 An enabled provider still uses a powerful existing token. Those tokens are not usage-only. The process is not sandboxed by this change. A bug in request construction, redirect handling, or a provider parser can still expose or misuse a token the user chose to allow. Disconnect stops later publishes from this app; it does not revoke the token at the provider.

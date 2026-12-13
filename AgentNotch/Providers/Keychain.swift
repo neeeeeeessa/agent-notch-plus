@@ -59,7 +59,8 @@ nonisolated final class KeychainSessionStore: @unchecked Sendable {
         raw: Data,
         account: String?,
         dataProtection: Bool,
-        now: Date
+        now: Date,
+        approvedSelection: (KeychainApprovedAccounts, String?)? = nil
     ) throws {
         let sanitized: KeychainCredentialSanitizer.Sanitized
         do {
@@ -80,6 +81,9 @@ nonisolated final class KeychainSessionStore: @unchecked Sendable {
         slot.account = account ?? ""
         slot.dataProtection = dataProtection
         slots[ticket.service] = slot
+        if let (store, account) = approvedSelection {
+            store.remember(account, for: ticket.service)
+        }
     }
 
     /// Clears a still-current failed grant. A stale ticket does not touch a newer payload.
@@ -256,7 +260,7 @@ nonisolated enum KeychainCacheLookup: Sendable {
 }
 
 nonisolated enum KeychainDirectOutcome: Sendable {
-    case data(Data)
+    case data(Data, account: String? = nil)
     case missing
     case interactionRefused
     case failed
@@ -268,10 +272,43 @@ nonisolated enum KeychainAccountResolution: Sendable {
     case unavailable
 }
 
+/// Non-secret identity of the account explicitly approved in Settings. Never stores credential data.
+nonisolated final class KeychainApprovedAccounts: @unchecked Sendable {
+    private let defaults: UserDefaults?
+    private let lock = NSLock()
+    private var accounts: [String: String] = [:]
+    private static let prefix = "keychainApprovedAccount.v1."
+
+    init(defaults: UserDefaults? = nil) { self.defaults = defaults }
+
+    func account(for service: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = defaults?.string(forKey: Self.prefix + service) ?? accounts[service]
+        return Self.valid(value)
+    }
+
+    func remember(_ account: String?, for service: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = Self.valid(account)
+        accounts[service] = value
+        if let value { defaults?.set(value, forKey: Self.prefix + service) }
+        else { defaults?.removeObject(forKey: Self.prefix + service) }
+    }
+
+    private static func valid(_ value: String?) -> String? {
+        guard let value, !value.isEmpty, value.utf8.count <= 256,
+              value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        return value
+    }
+}
+
 /// Foreground and background reads for the two allowlisted items.
 /// Closures stand in for Security, the Apple tool, and saved consent so tests never touch them.
 nonisolated final class KeychainAccessReader: @unchecked Sendable {
     let sessions: KeychainSessionStore
+    let approvedAccounts: KeychainApprovedAccounts
     var isApproved: @Sendable (AccountSlotID) -> Bool
     var isRefused: @Sendable (AccountSlotID) -> Bool
     var setRefused: @Sendable (AccountSlotID, Bool) -> Void
@@ -283,6 +320,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
 
     init(
         sessions: KeychainSessionStore = KeychainSessionStore(),
+        approvedAccounts: KeychainApprovedAccounts = KeychainApprovedAccounts(),
         isSlotApproved: @escaping @Sendable (AccountSlotID) -> Bool,
         isSlotRefused: @escaping @Sendable (AccountSlotID) -> Bool,
         setSlotRefused: @escaping @Sendable (AccountSlotID, Bool) -> Void,
@@ -293,6 +331,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.sessions = sessions
+        self.approvedAccounts = approvedAccounts
         self.isApproved = isSlotApproved
         self.isRefused = isSlotRefused
         self.setRefused = setSlotRefused
@@ -305,6 +344,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
 
     convenience init(
         sessions: KeychainSessionStore = KeychainSessionStore(),
+        approvedAccounts: KeychainApprovedAccounts = KeychainApprovedAccounts(),
         isApproved: @escaping @Sendable (ProviderID) -> Bool,
         isRefused: @escaping @Sendable (ProviderID) -> Bool,
         setRefused: @escaping @Sendable (ProviderID, Bool) -> Void,
@@ -315,7 +355,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.init(
-            sessions: sessions,
+            sessions: sessions, approvedAccounts: approvedAccounts,
             isSlotApproved: { $0.isPrimary && isApproved($0.vendor) },
             isSlotRefused: { !$0.isPrimary || isRefused($0.vendor) },
             setSlotRefused: { if $0.isPrimary { setRefused($0.vendor, $1) } },
@@ -328,6 +368,11 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         guard isApproved(provider), !isRefused(provider) else {
             throw UsageProviderError.needsAuth(Keychain.reconnectMessage)
         }
+        let selectedAccount = approvedAccounts.account(for: service)
+        if let account, let selectedAccount, account != selectedAccount {
+            throw UsageProviderError.needsAuth(Keychain.reconnectMessage)
+        }
+        let readAccount = account ?? selectedAccount
         switch sessions.lookupCache(
             service: service, account: account, dataProtection: dataProtection, now: now())
         {
@@ -345,9 +390,12 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         }
         var committed = false
         do {
-            let outcome = try directRead(service, account, dataProtection, false)
+            let outcome = try directRead(service, readAccount, dataProtection, false)
             switch outcome {
-            case .data(let raw):
+            case .data(let raw, let returnedAccount):
+                if let readAccount, let returnedAccount, readAccount != returnedAccount {
+                    throw UsageProviderError.needsAuth(Keychain.reconnectMessage)
+                }
                 let payload = try commit(
                     ticket, raw: raw, account: account, dataProtection: dataProtection)
                 committed = true
@@ -361,7 +409,8 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
                     ticket: ticket,
                     provider: provider,
                     service: service,
-                    account: account,
+                    account: readAccount,
+                    cacheAccount: account,
                     dataProtection: dataProtection
                 )
                 committed = true
@@ -385,8 +434,9 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         do {
             let outcome = try directRead(service, nil, false, true)
             switch outcome {
-            case .data(let raw):
-                _ = try commit(ticket, raw: raw, account: nil, dataProtection: false)
+            case .data(let raw, let selectedAccount):
+                _ = try commit(ticket, raw: raw, account: nil, dataProtection: false,
+                               approvedSelection: (approvedAccounts, selectedAccount))
                 committed = true
                 setRefused(provider, false)
             case .missing:
@@ -408,6 +458,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         provider: AccountSlotID,
         service: String,
         account: String?,
+        cacheAccount: String?,
         dataProtection: Bool
     ) throws -> Data? {
         guard isApproved(provider), !isRefused(provider) else {
@@ -437,17 +488,19 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         guard let raw = toolRead(service, exact) else {
             throw UsageProviderError.needsAuth("macOS refused the keychain read")
         }
-        return try commit(ticket, raw: raw, account: account, dataProtection: dataProtection)
+        return try commit(ticket, raw: raw, account: cacheAccount, dataProtection: dataProtection)
     }
 
     private func commit(
         _ ticket: KeychainSessionStore.GrantTicket,
         raw: Data,
         account: String?,
-        dataProtection: Bool
+        dataProtection: Bool,
+        approvedSelection: (KeychainApprovedAccounts, String?)? = nil
     ) throws -> Data {
         try sessions.completeGrant(
-            ticket, raw: raw, account: account, dataProtection: dataProtection, now: now())
+            ticket, raw: raw, account: account, dataProtection: dataProtection, now: now(),
+            approvedSelection: approvedSelection)
         guard
             case .hit(let payload) = sessions.lookupCache(
                 service: ticket.service, account: account, dataProtection: dataProtection, now: now())
@@ -696,6 +749,7 @@ nonisolated enum Keychain: Sendable {
     private static let credentialReadLog = Logger(
         subsystem: "local.agentnotch.credentialaccess", category: "readRoute")
     private static let access = KeychainAccessReader(
+        approvedAccounts: KeychainApprovedAccounts(defaults: .standard),
         isSlotApproved: { slot in
             let key = slot.isPrimary ? "usageAccessProviders" : "enabledAccountSlots.v1"
             return UserDefaults.standard.stringArray(forKey: key)?.contains(slot.rawValue) == true
@@ -875,7 +929,7 @@ nonisolated enum Keychain: Sendable {
         switch status {
         case errSecSuccess:
             guard let data = result as? Data else { return .failed }
-            return .data(data)
+            return .data(data, account: match.account)
         case errSecItemNotFound:
             return .missing
         case errSecAuthFailed, errSecInteractionNotAllowed, errSecUserCanceled:
