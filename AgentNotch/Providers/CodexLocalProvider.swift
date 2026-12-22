@@ -19,15 +19,31 @@ nonisolated struct CodexLocalProvider: UsageProvider {
     func fetch() async throws -> ProviderSnapshot {
         do {
             return try await requiredSnapshot()
-        } catch UsageProviderError.needsAuth where authFileURL != nil {
-            if let authFileURL, FileManager.default.fileExists(atPath: authFileURL.path),
-               let renewal, await renewal.renew()
-            {
+        } catch UsageProviderError.needsAuth(let message) where renewal != nil {
+            // Only a file-backed sign-in is renewed. The CLI cannot renew a Keychain-only primary sign-in
+            // from here, and that path keeps its own reconnect message.
+            if let renewal, FileManager.default.fileExists(atPath: renewableAuthFile.path), await renewal.renew() {
                 try Task.checkCancellation()
                 return try await requiredSnapshot()
             }
+            throw UsageProviderError.needsAuth(slot.isPrimary ? message : authMessage)
+        } catch UsageProviderError.needsAuth where authFileURL != nil {
             throw UsageProviderError.needsAuth(authMessage)
         }
+    }
+
+    func resetManualBackoff() {
+        Keychain.resetBackoff(for: slot)
+        renewal?.resetBackoff()
+    }
+
+    /// The isolated slot's `auth.json`, or the default `~/.codex/auth.json` for the built-in account.
+    private var renewableAuthFile: URL {
+        authFileURL ?? Self.defaultAuthFile
+    }
+
+    static var defaultAuthFile: URL {
+        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex/auth.json")
     }
 
     private func requiredSnapshot() async throws -> ProviderSnapshot {
@@ -96,9 +112,7 @@ nonisolated struct CodexLocalProvider: UsageProvider {
 
     func authFileData() -> Data? {
         if let authFileURL { return AccountPaths.readOwnedFile(authFileURL) }
-        let url = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".codex/auth.json")
-        return try? Data(contentsOf: url)
+        return try? Data(contentsOf: Self.defaultAuthFile)
     }
 
     /// Live quota calls accept only an OAuth access token. API keys are not sent to the usage endpoint.
@@ -309,32 +323,64 @@ nonisolated struct CodexLocalProvider: UsageProvider {
 }
 
 
+/// Lets the official Codex CLI renew its own sign-in. Agent Notch never reads or uses the refresh token:
+/// `codex debug models` loads the signed-in config, which refreshes an expired access token as a side effect.
 nonisolated final class CodexCLIRenewal: @unchecked Sendable {
-    private let directory: URL
+    /// One attempt per window, so a signed-out CLI is not launched on every poll.
+    static let minInterval: TimeInterval = 600
+
+    /// nil is the built-in account in the default `~/.codex`. Its `config.toml` is never touched.
+    let directory: URL?
     private let lock = NSLock()
     private var lastAttempt: Date?
+    private let clock: @Sendable () -> Date
+    private let runCLI: (@Sendable () async -> Void)?
 
-    init(directory: URL) {
+    init(
+        directory: URL?,
+        clock: @escaping @Sendable () -> Date = { Date() },
+        runCLI: (@Sendable () async -> Void)? = nil
+    ) {
         self.directory = directory
+        self.clock = clock
+        self.runCLI = runCLI
     }
 
+    /// A click or reconnect may run the CLI again before the window ends.
+    func resetBackoff() {
+        lock.withLock { lastAttempt = nil }
+    }
+
+    /// Returns false when an attempt already ran inside `minInterval`, or the CLI could not be started.
     func renew() async -> Bool {
-        #if AGENTNOTCH_DEMO
-        return false
-        #else
-        let now = Date()
+        let now = clock()
         let allowed = lock.withLock {
-            if let lastAttempt, now.timeIntervalSince(lastAttempt) < 600 { return false }
+            if let lastAttempt, now.timeIntervalSince(lastAttempt) < Self.minInterval { return false }
             lastAttempt = now
             return true
         }
-        guard allowed,
-            let exe = VendorAccountLoginRunner.executable(in: VendorAccountLoginRunner.codexCandidates)
+        guard allowed else { return false }
+        if let runCLI {
+            await runCLI()
+            return !Task.isCancelled
+        }
+        #if AGENTNOTCH_DEMO
+        return false
+        #else
+        guard let exe = VendorAccountLoginRunner.executable(in: VendorAccountLoginRunner.codexCandidates)
         else { return false }
-        guard (try? VendorAccountLoginRunner.configureCodex(directory)) != nil else { return false }
         var env = VendorAccountLoginRunner.basicEnvironment
-        env["CODEX_HOME"] = directory.path
-        try? await AccountCLI.run(exe, ["debug", "models"], in: directory, env: env, timeout: .seconds(30))
+        let cwd: URL
+        if let directory {
+            guard (try? VendorAccountLoginRunner.configureCodex(directory)) != nil else { return false }
+            env["CODEX_HOME"] = directory.path
+            cwd = directory
+        } else {
+            // Default CODEX_HOME. Nothing is written to `~/.codex`.
+            let home = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".codex", isDirectory: true)
+            cwd = FileManager.default.fileExists(atPath: home.path) ? home : FileManager.default.temporaryDirectory
+        }
+        try? await AccountCLI.run(exe, ["debug", "models"], in: cwd, env: env, timeout: .seconds(30))
         return !Task.isCancelled
         #endif
     }

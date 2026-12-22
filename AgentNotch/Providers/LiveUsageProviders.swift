@@ -8,7 +8,7 @@ nonisolated enum LiveUsageProviders {
         if slot.isPrimary {
             switch slot.vendor {
             case .claude: return ClaudeOAuthProvider()
-            case .codex: return CodexLocalProvider()
+            case .codex: return CodexLocalProvider(renewal: CodexCLIRenewal(directory: nil))
             case .grokBuild: return GrokBuildProvider()
             case .antigravity: return AntigravityProvider()
             }

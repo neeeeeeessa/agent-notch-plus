@@ -1,4 +1,3 @@
-import AppKit
 import CoreFoundation
 import Darwin
 import Foundation
@@ -17,47 +16,74 @@ nonisolated struct AntigravityProvider: UsageProvider {
         try await $0.post($1)
     }
 
+    /// RAM only. The endpoint that last returned this account's reading, tried first on the next poll.
     private final class DiscoveryCache: Sendable {
-        let lastMiss = Mutex<ContinuousClock.Instant?>(nil)
+        let lastEndpoint = Mutex<AntigravityEndpoint?>(nil)
     }
     private let discoveryCache = DiscoveryCache()
-    private static let appBundleIdentifiers = ["com.google.antigravity", "com.google.antigravity-ide"]
-    var now: @Sendable () -> ContinuousClock.Instant = { .now }
-    var appIsRunning: @Sendable () -> Bool = {
-        Self.appBundleIdentifiers.contains {
-            !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
-        }
-    }
+    /// Which accounts the added (isolated) Antigravity slots are signed into. RAM only.
+    var accountRegistry: AntigravityAccountRegistry = .shared
 
+    /// Forgets the remembered endpoint, so the next read probes every candidate in discovery order.
     func resetDiscoveryBackoff() {
-        discoveryCache.lastMiss.withLock { $0 = nil }
+        discoveryCache.lastEndpoint.withLock { $0 = nil }
     }
 
     func resetManualBackoff() {
         resetDiscoveryBackoff()
     }
 
+    /// The endpoint a later read tries first. Tests only.
+    var preferredEndpoint: AntigravityEndpoint? {
+        discoveryCache.lastEndpoint.withLock { $0 }
+    }
+
     @concurrent
     func fetch() async throws -> ProviderSnapshot {
         try Task.checkCancellation()
         if let directory = isolatedDirectory {
-            if let isolatedFetch { return try await isolatedFetch(directory) }
-            return try await fetchIsolated(directory: directory)
+            let snapshot: ProviderSnapshot
+            if let isolatedFetch {
+                snapshot = try await isolatedFetch(directory)
+            } else {
+                snapshot = try await fetchIsolated(directory: directory)
+            }
+            try Task.checkCancellation()
+            accountRegistry.register(snapshot.accountBinding, for: slot)
+            return snapshot
         }
         let hubs = discovery.hubs()
-        if !hubs.isEmpty { resetDiscoveryBackoff() }
-        var attempted = Set<AntigravityEndpoint>()
+        // Never sends a token over plain HTTP without a TLS failure in this same read.
+        let preferred = discoveryCache.lastEndpoint.withLock { $0 }.flatMap { $0.plainHTTP && !$0.token.isEmpty ? nil : $0 }
+        /// canDowngrade per attempted endpoint, so a preferred endpoint tried early keeps its fallback.
+        var attempted: [AntigravityEndpoint: Bool] = [:]
         var failure: UsageProviderError?
         var authenticationFailure: UsageProviderError?
+        var skippedIsolatedAccount = false
+
+        func accept(_ snapshot: ProviderSnapshot, from endpoint: AntigravityEndpoint) -> ProviderSnapshot? {
+            // Another running Antigravity signed into an added account. Showing it here would duplicate that card.
+            if accountRegistry.isIsolatedBinding(snapshot.accountBinding) {
+                skippedIsolatedAccount = true
+                return nil
+            }
+            if !(endpoint.plainHTTP && !endpoint.token.isEmpty) {
+                discoveryCache.lastEndpoint.withLock { $0 = endpoint }
+            }
+            return snapshot
+        }
 
         func attempt(_ endpoint: AntigravityEndpoint, verifiedTLS: Bool = false) async throws -> (ProviderSnapshot?, canDowngrade: Bool) {
             try Task.checkCancellation()
-            guard attempted.insert(endpoint).inserted else { return (nil, false) }
+            if let canDowngrade = attempted[endpoint] { return (nil, canDowngrade) }
+            attempted[endpoint] = false
             do {
-                return (try await read(endpoint), false)
+                return (accept(try await read(endpoint), from: endpoint), false)
             } catch let error as URLError {
                 try Task.checkCancellation()
-                return (nil, Self.permitsHTTPFallback(error.code, verifiedTLS: verifiedTLS))
+                let canDowngrade = Self.permitsHTTPFallback(error.code, verifiedTLS: verifiedTLS)
+                attempted[endpoint] = canDowngrade
+                return (nil, canDowngrade)
             } catch let error as UsageProviderError {
                 if case .authenticationRejected = error {
                     authenticationFailure = authenticationFailure ?? error
@@ -71,6 +97,10 @@ nonisolated struct AntigravityProvider: UsageProvider {
         // A hub knows the separate HTTPS and HTTP ports. Never probe a known HTTP port over TLS.
         let verifiedTLSPorts = Set(hubs.compactMap { $0.https?.port })
         var blockedPlainPorts = Set<Int>()
+        if let preferred, hubs.contains(where: { $0.https == preferred }),
+           let snapshot = try await attempt(preferred, verifiedTLS: true).0 {
+            return snapshot
+        }
         for hub in hubs {
             if let https = hub.https {
                 let (snapshot, canDowngrade) = try await attempt(https, verifiedTLS: true)
@@ -82,12 +112,14 @@ nonisolated struct AntigravityProvider: UsageProvider {
             }
             if let http = hub.http, let snapshot = try await attempt(http).0 { return snapshot }
         }
-        let shouldScan = discoveryCache.lastMiss.withLock { miss in
-            miss.map { now() - $0 >= .seconds(120) } ?? true
-        }
-        if shouldScan || appIsRunning(), let candidates = discovery.processEndpoints() {
+        // Scanned on every read that the hubs did not answer, so a CLI-only server such as T3 Code's
+        // `antigravity acp` is seen on the next poll after it starts.
+        if let candidates = discovery.processEndpoints() {
             try Task.checkCancellation()
-            if candidates.isEmpty { discoveryCache.lastMiss.withLock { $0 = now() } }
+            if let preferred, candidates.contains(preferred),
+               let snapshot = try await attempt(preferred, verifiedTLS: verifiedTLSPorts.contains(preferred.port)).0 {
+                return snapshot
+            }
             var fallbacks: [AntigravityEndpoint] = []
             for candidate in candidates {
                 let (snapshot, canDowngrade) = try await attempt(candidate, verifiedTLS: verifiedTLSPorts.contains(candidate.port))
@@ -101,7 +133,32 @@ nonisolated struct AntigravityProvider: UsageProvider {
             }
         }
         try Task.checkCancellation()
-        throw authenticationFailure ?? failure ?? UsageProviderError.needsAuth("Open Antigravity to update your usage")
+        // Every readable server belonged to an added account: say so instead of a transport error from another port.
+        throw authenticationFailure ?? (skippedIsolatedAccount ? nil : failure)
+            ?? UsageProviderError.needsAuth(Self.openAntigravityMessage)
+    }
+
+    static let openAntigravityMessage = "Open Antigravity to update your usage"
+
+    /// An added account seen earlier in this session may already be served by a verified running
+    /// Antigravity (the desktop app or another `antigravity acp`). Reads only discovery's verified
+    /// candidates, exactly as listed, and returns a reading only when its account matches.
+    func readingFromRunningProcess(matching binding: String) async throws -> ProviderSnapshot? {
+        guard let candidates = discovery.processEndpoints() else { return nil }
+        for candidate in candidates {
+            try Task.checkCancellation()
+            let snapshot: ProviderSnapshot
+            do {
+                snapshot = try await read(candidate)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                continue
+            }
+            if AntigravityAccountRegistry.normalize(snapshot.accountBinding) == binding { return snapshot }
+        }
+        return nil
     }
 
     private func fetchIsolated(directory: URL) async throws -> ProviderSnapshot {
@@ -112,6 +169,10 @@ nonisolated struct AntigravityProvider: UsageProvider {
         try AccountPaths.privateDirectory(config, create: false)
         let existing = discovery.isolatedEndpoints(config: config)
         if let snapshot = try await firstIsolatedReading(existing) { return snapshot }
+        if let known = accountRegistry.binding(for: slot),
+           let snapshot = try await readingFromRunningProcess(matching: known) {
+            return snapshot
+        }
 
         let exe = try VendorAccountLoginRunner.antigravityExecutable()
         defer { Self.pruneEphemeralArtifacts(in: directory) }
@@ -255,6 +316,38 @@ nonisolated struct AntigravityProvider: UsageProvider {
         }
     }
 
+}
+
+/// Which account each added Antigravity slot was last read as, so the built-in card does not repeat it.
+/// RAM only: never persisted, logged, or shown. Keys are slots, values are lowercased account emails.
+nonisolated final class AntigravityAccountRegistry: Sendable {
+    static let shared = AntigravityAccountRegistry()
+    private let bindings = Mutex<[AccountSlotID: String]>([:])
+
+    static func normalize(_ binding: String?) -> String? {
+        guard let value = binding?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !value.isEmpty
+        else { return nil }
+        return value
+    }
+
+    /// Only added Antigravity slots register. A nil binding leaves the last known account in place.
+    func register(_ binding: String?, for slot: AccountSlotID) {
+        guard !slot.isPrimary, slot.vendor == .antigravity, let value = Self.normalize(binding) else { return }
+        bindings.withLock { $0[slot] = value }
+    }
+
+    func unregister(_ slot: AccountSlotID) {
+        _ = bindings.withLock { $0.removeValue(forKey: slot) }
+    }
+
+    func binding(for slot: AccountSlotID) -> String? {
+        bindings.withLock { $0[slot] }
+    }
+
+    func isIsolatedBinding(_ binding: String?) -> Bool {
+        guard let value = Self.normalize(binding) else { return false }
+        return bindings.withLock { $0.values.contains(value) }
+    }
 }
 
 nonisolated struct AntigravityEndpoint: Hashable {

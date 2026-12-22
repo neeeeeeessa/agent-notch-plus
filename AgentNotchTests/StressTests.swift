@@ -365,7 +365,7 @@ extension StressTests {
         #expect(defaults.data(forKey: UsageStore.savedReadingsKey) == Data("{}".utf8))
     }
 
-    @Test @MainActor func hubRecoveryBypassesMissBackoffAndAccountSwitchHasNoTransition() async throws {
+    @Test @MainActor func processScanRunsOnEveryMissAndAccountSwitchHasNoTransition() async throws {
         let port = Mutex(4100)
         let scans = Mutex(0)
         var discovery = AntigravityDiscovery()
@@ -382,8 +382,7 @@ extension StressTests {
             scans.withLock { $0 += 1 }
             return ""
         }
-        let launch = Mutex(false)
-        var provider = AntigravityProvider(discovery: discovery) { endpoint, method in
+        let provider = AntigravityProvider(discovery: discovery) { endpoint, method in
             guard method == .status else { throw UsageProviderError.unavailable("No grouped quota") }
             let account = endpoint.port == 4100 ? "first@example.invalid" : "second@example.invalid"
             let remaining = endpoint.port == 4100 ? 0.5 : 0
@@ -392,7 +391,6 @@ extension StressTests {
             {"label":"Gemini","quotaInfo":{"remainingFraction":\(remaining)}}]}}}
             """.utf8)
         }
-        provider.appIsRunning = { launch.withLock { $0 } }
         let domain = "StressTests.recovery.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -404,14 +402,11 @@ extension StressTests {
         await refresh()
         #expect(store.status(for: .antigravity).snapshot?.account == "first@example.invalid")
         port.withLock { $0 = 0 }
+        // No miss backoff: a CLI-only server that starts later is found on the very next read.
         for _ in 0..<10 { await refresh() }
-        #expect(scans.withLock { $0 } == 1)
+        #expect(scans.withLock { $0 } == 10)
         #expect(store.status(for: .antigravity).isStale)
         #expect(store.awaitingOwnerTool.contains(.antigravity))
-        launch.withLock { $0 = true }
-        await refresh()
-        #expect(scans.withLock { $0 } == 2)
-        launch.withLock { $0 = false }
         port.withLock { $0 = 4200 }
         await refresh()
         let snapshot = try #require(store.status(for: .antigravity).snapshot)
@@ -624,7 +619,7 @@ extension StressTests {
         #expect(LimitEvent.detect(previous: previous, current: current, now: .now).isEmpty)
     }
 
-    @Test @MainActor func deadlineMissIsNotCachedAndCircleClickSkipsBackoff() async throws {
+    @Test @MainActor func everyReadScansProcessesWithoutMissBackoff() async throws {
         let scans = Mutex(0)
         let base = ContinuousClock.now
         let clock = Mutex(base)
@@ -636,8 +631,7 @@ extension StressTests {
             if count == 1 { clock.withLock { $0 = base + .seconds(4) } }
             return ""
         }
-        var provider = AntigravityProvider(discovery: discovery)
-        provider.appIsRunning = { false }
+        let provider = AntigravityProvider(discovery: discovery)
         let domain = "StressTests.backoff.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -648,14 +642,14 @@ extension StressTests {
             store.refresh(.antigravity)
             await store.refreshTask(for: .antigravity)?.value
         }
-        #expect(scans.withLock { $0 } == 2)
+        #expect(scans.withLock { $0 } == 3)
         NotchViewModel(preferences: preferences, store: store).cellClicked(.antigravity)
         await store.refreshTask(for: .antigravity)?.value
-        #expect(scans.withLock { $0 } == 3)
+        #expect(scans.withLock { $0 } == 4)
         store.setEnabledProviders([])
         store.setEnabledProviders([.antigravity])
         await store.refreshTask(for: .antigravity)?.value
-        #expect(scans.withLock { $0 } == 4)
+        #expect(scans.withLock { $0 } == 5)
     }
 }
 

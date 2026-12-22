@@ -206,6 +206,9 @@ nonisolated final class KeychainSessionStore: @unchecked Sendable {
 }
 
 nonisolated enum KeychainCredentialSanitizer {
+    static let claudeSignedOutMessage = "Signed out in Claude Code. Run `claude auth login` to update your usage."
+    static let isolatedClaudeSignedOutMessage = "Sign in to Claude in Settings to update your usage"
+
     struct Sanitized: Sendable {
         var payload: Data
         var expiresAt: Date?
@@ -215,10 +218,18 @@ nonisolated enum KeychainCredentialSanitizer {
     nonisolated static func sanitize(service: String, raw: Data, now: Date) throws -> Sanitized {
         switch service {
         case _ where ClaudeOAuthStore.isClaudeCredentialsService(service):
+            // Claude Code writes an empty token or a zero expiry when it is signed out. That is not
+            // an expired sign-in that the next use of Claude Code renews on its own.
             guard let session = ClaudeOAuthSession.fromClaudeCodeBlob(raw),
                 !session.accessToken.isEmpty,
-                session.expires > now
+                session.expiresAt > 0
             else {
+                let message = service == ClaudeOAuthStore.claudeCodeService
+                    ? claudeSignedOutMessage
+                    : isolatedClaudeSignedOutMessage
+                throw UsageProviderError.authenticationRejected(message)
+            }
+            guard session.expires > now else {
                 throw UsageProviderError.needsAuth("Existing sign-in was not found")
             }
             let payload = try JSONSerialization.data(withJSONObject: [
@@ -280,6 +291,20 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
     var isKeychainUnlocked: @Sendable () -> Bool
     var toolRead: @Sendable (String, String) -> Data?
     var now: @Sendable () -> Date
+    /// Attributes-only modification date of the item the tool would read (service, exact account, data protection).
+    /// nil means unknown, and an unknown date never suppresses the tool.
+    var itemModificationDate: @Sendable (String, String?, Bool) -> Date?
+
+    /// A tool read whose payload failed sanitization. Holds no secret: only the item's modification
+    /// date, the exact account it was read for, and the non-secret error that was thrown.
+    private struct FailedToolRead {
+        var account: String
+        var modifiedAt: Date
+        var error: UsageProviderError
+    }
+
+    private let failedToolLock = NSLock()
+    private var failedToolReads: [String: FailedToolRead] = [:]
 
     init(
         sessions: KeychainSessionStore = KeychainSessionStore(),
@@ -290,7 +315,8 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         resolveAccount: @escaping @Sendable (String) throws -> KeychainAccountResolution,
         isKeychainUnlocked: @escaping @Sendable () -> Bool,
         toolRead: @escaping @Sendable (String, String) -> Data?,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        itemModificationDate: @escaping @Sendable (String, String?, Bool) -> Date? = { _, _, _ in nil }
     ) {
         self.sessions = sessions
         self.isApproved = isSlotApproved
@@ -301,6 +327,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         self.isKeychainUnlocked = isKeychainUnlocked
         self.toolRead = toolRead
         self.now = now
+        self.itemModificationDate = itemModificationDate
     }
 
     convenience init(
@@ -312,7 +339,8 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         resolveAccount: @escaping @Sendable (String) throws -> KeychainAccountResolution,
         isKeychainUnlocked: @escaping @Sendable () -> Bool,
         toolRead: @escaping @Sendable (String, String) -> Data?,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        itemModificationDate: @escaping @Sendable (String, String?, Bool) -> Date? = { _, _, _ in nil }
     ) {
         self.init(
             sessions: sessions,
@@ -320,7 +348,20 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
             isSlotRefused: { !$0.isPrimary || isRefused($0.vendor) },
             setSlotRefused: { if $0.isPrimary { setRefused($0.vendor, $1) } },
             directRead: directRead, resolveAccount: resolveAccount,
-            isKeychainUnlocked: isKeychainUnlocked, toolRead: toolRead, now: now)
+            isKeychainUnlocked: isKeychainUnlocked, toolRead: toolRead, now: now,
+            itemModificationDate: itemModificationDate)
+    }
+
+    /// Lets the next background read run `/usr/bin/security` again for this service.
+    /// Called on an explicit click, a foreground grant, or when the account is turned off or removed.
+    /// It is deliberately not called when a poll's own needsAuth drops the RAM session.
+    func clearFailedToolRead(service: String) {
+        failedToolLock.withLock { _ = failedToolReads.removeValue(forKey: service) }
+    }
+
+    /// True while a failed tool read is remembered for this service. Tests only.
+    func hasFailedToolRead(service: String) -> Bool {
+        failedToolLock.withLock { failedToolReads[service] != nil }
     }
 
     func data(service: String, account: String?, dataProtection: Bool) throws -> Data? {
@@ -378,6 +419,7 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         guard let provider = Keychain.slot(for: service) else {
             throw UsageProviderError.unavailable("Keychain service is not allowlisted")
         }
+        clearFailedToolRead(service: service)
         guard let ticket = sessions.beginGrant(service: service) else {
             throw UsageProviderError.unavailable(Keychain.grantInProgressMessage)
         }
@@ -434,10 +476,41 @@ nonisolated final class KeychainAccessReader: @unchecked Sendable {
         guard isApproved(provider), !isRefused(provider) else {
             throw UsageProviderError.needsAuth(Keychain.reconnectMessage)
         }
+        // The same unusable item would fail the same way. Skip the tool until the owning tool rewrites it.
+        let modifiedAt = itemModificationDate(service, exact, dataProtection)
+        if let modifiedAt, let failed = failedToolRead(service: service, account: exact, modifiedAt: modifiedAt) {
+            throw failed
+        }
         guard let raw = toolRead(service, exact) else {
             throw UsageProviderError.needsAuth("macOS refused the keychain read")
         }
+        do {
+            _ = try KeychainCredentialSanitizer.sanitize(service: service, raw: raw, now: now())
+        } catch let error as UsageProviderError {
+            switch error {
+            case .needsAuth, .authenticationRejected:
+                if let modifiedAt { recordFailedToolRead(service: service, account: exact, modifiedAt: modifiedAt, error: error) }
+            default:
+                break
+            }
+            throw error
+        }
+        clearFailedToolRead(service: service)
         return try commit(ticket, raw: raw, account: account, dataProtection: dataProtection)
+    }
+
+    private func failedToolRead(service: String, account: String, modifiedAt: Date) -> UsageProviderError? {
+        failedToolLock.withLock {
+            guard let failed = failedToolReads[service], failed.account == account, failed.modifiedAt == modifiedAt
+            else { return nil }
+            return failed.error
+        }
+    }
+
+    private func recordFailedToolRead(service: String, account: String, modifiedAt: Date, error: UsageProviderError) {
+        failedToolLock.withLock {
+            failedToolReads[service] = FailedToolRead(account: account, modifiedAt: modifiedAt, error: error)
+        }
     }
 
     private func commit(
@@ -684,7 +757,10 @@ nonisolated enum Keychain: Sendable {
             services.removeValue(forKey: service)
             return service
         }
-        if let service { access.sessions.discard(service: service) }
+        if let service {
+            access.sessions.discard(service: service)
+            access.clearFailedToolRead(service: service)
+        }
         UserDefaults.standard.removeObject(forKey: refusalKey(slot))
     }
     static let reconnectMessage =
@@ -731,6 +807,9 @@ nonisolated enum Keychain: Sendable {
                 credentialReadLog.notice("Approved local Keychain tool read completed")
             }
             return data
+        },
+        itemModificationDate: { service, account, dataProtection in
+            itemModificationDate(service: service, account: account, dataProtection: dataProtection)
         }
     )
 
@@ -793,8 +872,16 @@ nonisolated enum Keychain: Sendable {
 
     static func clearApprovedSession(provider id: ProviderID) { clearApprovedSession(slot: .primary(id)) }
 
+    /// Drops the RAM session only. A remembered failed tool read stays, so a poll's own needsAuth
+    /// does not undo the modification-date gate. See `resetBackoff(for:)`.
     static func clearApprovedSession(slot: AccountSlotID) {
         if let service = service(for: slot) { access.sessions.discard(service: service) }
+    }
+
+    /// An explicit click, or turning the account off or removing it: the next background read may run
+    /// `/usr/bin/security` again even if the item has not changed.
+    static func resetBackoff(for slot: AccountSlotID) {
+        if let service = service(for: slot) { access.clearFailedToolRead(service: service) }
     }
 
     /// Settings disappeared during a foreground grant. A background read for an enabled account is left alone.
@@ -883,6 +970,26 @@ nonisolated enum Keychain: Sendable {
         default:
             return .failed
         }
+    }
+
+    /// Silent attributes-only query for the newest matching item's modification date. No data is requested,
+    /// so no secret is read and no dialog can open. Unknown services and any error return nil.
+    private static func itemModificationDate(service: String, account: String?, dataProtection: Bool) -> Date? {
+        osLock.lock()
+        defer { osLock.unlock() }
+        guard readableServices.contains(service) else { return nil }
+        var wasAllowed = DarwinBoolean(true)
+        guard SecKeychainGetUserInteractionAllowed(&wasAllowed) == errSecSuccess else { return nil }
+        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return nil }
+        defer { SecKeychainSetUserInteractionAllowed(wasAllowed.boolValue) }
+        var matching = query(service: service, account: account, dataProtection: dataProtection)
+        matching[kSecReturnAttributes] = true
+        matching[kSecReturnPersistentRef] = true
+        matching[kSecMatchLimit] = kSecMatchLimitAll
+        matching[kSecUseAuthenticationUI] = kSecUseAuthenticationUIFail
+        var result: AnyObject?
+        guard SecItemCopyMatching(matching as CFDictionary, &result) == errSecSuccess, let result else { return nil }
+        return KeychainItemSelection.newest(from: result)?.modifiedAt
     }
 
     /// Service-scoped attribute query. Same-account duplicates are allowed. Different or missing accounts are not.

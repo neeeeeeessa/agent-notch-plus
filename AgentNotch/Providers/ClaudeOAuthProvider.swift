@@ -17,10 +17,14 @@ nonisolated struct ClaudeOAuthProvider: UsageProvider {
         guard Keychain.slot(for: service) == slot else {
             throw UsageProviderError.needsAuth(authHint)
         }
-        guard
-            let data = try Keychain.data(
-                service: service, dataProtection: false)
-        else {
+        let stored: Data?
+        do {
+            stored = try Keychain.data(service: service, dataProtection: false)
+        } catch UsageProviderError.authenticationRejected {
+            // Claude Code is signed out (empty token or zero expiry). Using it will not renew this on its own.
+            throw UsageProviderError.authenticationRejected(signedOutHint)
+        }
+        guard let data = stored else {
             throw UsageProviderError.needsAuth(authHint)
         }
         guard let session = ClaudeOAuthSession.fromClaudeCodeBlob(data) else {
@@ -53,6 +57,17 @@ nonisolated struct ClaudeOAuthProvider: UsageProvider {
             accountBinding: AccountIdentity.digest(account.map { "claude:\($0.lowercased())" } ?? "claude-tok:\(accessToken)")
         )
     }
+
+    /// A click re-checks the Keychain item through `/usr/bin/security` even when it has not changed.
+    func resetManualBackoff() {
+        Keychain.resetBackoff(for: slot)
+    }
+
+    private var signedOutHint: String {
+        slot.isPrimary ? Self.signedOutInClaudeCode : "Sign in to Claude in Settings to update your usage"
+    }
+
+    static let signedOutInClaudeCode = KeychainCredentialSanitizer.claudeSignedOutMessage
 
     private func accountEmail() -> String? {
         let directory = configDirectory ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
