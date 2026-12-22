@@ -108,6 +108,7 @@ nonisolated struct VendorAccountLoginRunner: AccountLoginPerforming {
         env["HOME"] = directory.path
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
         return env
     }

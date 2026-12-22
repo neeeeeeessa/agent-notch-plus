@@ -23,6 +23,15 @@ struct MultiAccountTests {
         return (root, AccountPaths(baseDirectory: root.appendingPathComponent("accounts", isDirectory: true)))
     }
 
+    @Test func antigravityEnvironmentForcesFileTokenStorage() {
+        let dir = URL(fileURLWithPath: "/tmp/agentnotch-antigravity-test", isDirectory: true)
+        let env = VendorAccountLoginRunner.antigravityEnvironment(dir)
+        #expect(env["HOME"] == dir.path)
+        #expect(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
+        #expect(env["AGY_ACP_FORCE_FILE_STORAGE"] == "1")
+        #expect(env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1")
+    }
+
     @Test func slotIDsAreCanonicalAndKeepLegacyKeys() throws {
         for vendor in ProviderID.allCases {
             let primary = try #require(AccountSlotID(rawValue: vendor.rawValue))
