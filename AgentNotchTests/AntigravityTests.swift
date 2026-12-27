@@ -66,6 +66,42 @@ struct AntigravityTests {
         #expect(await calls.all() == ["1234:false:RetrieveUserQuotaSummary", "1234:false:GetUserStatus"])
     }
 
+    /// Antigravity 2.43.1's desktop hub file says `"httpsPort": 0` and its argv names no token, so
+    /// the hub's HTTP port is the only way in.
+    @Test func hubWithZeroHTTPSPortIsReadOverItsHTTPPort() async throws {
+        var discovery = discoveryFixture()
+        discovery.read = { _ in Data(#"{"pid":42,"httpsPort":0,"httpPort":1234,"csrfToken":"hub"}"#.utf8) }
+        let base = discovery.run
+        discovery.run = { command, args in
+            // No process-scan fallback: the desktop server's argv carries no token.
+            if command == "/bin/ps", args.contains("-x") { return "" }
+            return base(command, args)
+        }
+        #expect(discovery.hubs() == [AntigravityDiscovery.HubEndpoints(
+            https: nil, http: AntigravityEndpoint(port: 1234, token: "hub", plainHTTP: true)
+        )])
+
+        let calls = Calls()
+        let provider = AntigravityProvider(discovery: discovery) { endpoint, method in
+            await calls.record(endpoint, method)
+            return Data(Self.liveSummary.utf8)
+        }
+        #expect(try await provider.fetch().headline?.label == "Gemini session")
+        #expect(await calls.all() == ["1234:true:RetrieveUserQuotaSummary", "1234:true:GetUserStatus"])
+    }
+
+    /// Port 0 only means "not offered". An HTTPS port the hub's process does not own still rejects the hub,
+    /// and an HTTP port it does not own is never asked.
+    @Test func hubPortsMustStillBelongToItsProcess() {
+        var discovery = discoveryFixture()
+        discovery.read = { _ in Data(#"{"pid":42,"httpsPort":999,"httpPort":1234,"csrfToken":"hub"}"#.utf8) }
+        #expect(discovery.hubs().isEmpty)
+        for ports in [#""httpsPort":0,"httpPort":999"#, #""httpsPort":0,"httpPort":0"#, #""httpsPort":0"#] {
+            discovery.read = { _ in Data(#"{"pid":42,\#(ports),"csrfToken":"hub"}"#.utf8) }
+            #expect(discovery.hubs().isEmpty)
+        }
+    }
+
     /// Antigravity 2.35.2 has no GetUnleashData; a server that only 404s it must still be read.
     @Test func serverWithoutProbeMethodIsStillRead() async throws {
         let provider = AntigravityProvider(discovery: discoveryFixture()) { endpoint, method in

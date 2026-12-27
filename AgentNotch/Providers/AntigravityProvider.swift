@@ -53,7 +53,7 @@ nonisolated struct AntigravityProvider: UsageProvider {
             return snapshot
         }
         let hubs = discovery.hubs()
-        // Never sends a token over plain HTTP without a TLS failure in this same read.
+        // A remembered endpoint never sends a token over plain HTTP: that takes a TLS failure in this read, or a hub with no HTTPS port.
         let preferred = discoveryCache.lastEndpoint.withLock { $0 }.flatMap { $0.plainHTTP && !$0.token.isEmpty ? nil : $0 }
         /// canDowngrade per attempted endpoint, so a preferred endpoint tried early keeps its fallback.
         var attempted: [AntigravityEndpoint: Bool] = [:]
@@ -600,9 +600,11 @@ nonisolated struct AntigravityDiscovery {
                 portsByProcess[hub.pid] = listeningPorts(hub.pid)
             }
             let ports = portsByProcess[hub.pid] ?? []
+            // Port 0 means no listener: the desktop app (seen in 2.43.1) writes "httpsPort": 0 and serves only HTTP.
+            let advertisedHTTPS = hub.httpsPort == 0 ? nil : hub.httpsPort
             // An advertised HTTPS port must belong to this PID before the hub can be trusted.
-            if let httpsPort = hub.httpsPort, !ports.contains(httpsPort) { continue }
-            let https = hub.httpsPort.map { AntigravityEndpoint(port: $0, token: hub.csrfToken) }
+            if let advertisedHTTPS, !ports.contains(advertisedHTTPS) { continue }
+            let https = advertisedHTTPS.map { AntigravityEndpoint(port: $0, token: hub.csrfToken) }
             let http = hub.httpPort.flatMap { port in
                 ports.contains(port) ? AntigravityEndpoint(port: port, token: hub.csrfToken, plainHTTP: true) : nil
             }
